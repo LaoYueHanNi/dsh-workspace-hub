@@ -8,17 +8,29 @@ import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
+import { filterVisibleSessions } from '../shared/session-tree.ts'
 import { buildSessionFileAddress } from './api.ts'
-import { en, NS, zh } from './locales.ts'
-import { WorkbenchPage } from './WorkbenchPage.tsx'
+import { ChatRequirementCard } from './components/ChatRequirementCard.tsx'
+import { createTranslator, en, NS, zh, type LocaleKey } from './locales.ts'
+import {
+  HubClientStore,
+  type DshSessionStatusServiceLike,
+  type SessionLiveStatusKind,
+} from './store/hub-store.ts'
+import { WorkbenchShell } from './WorkbenchShell.tsx'
 
 export const name = 'workspace-hub-client'
 export const inject = ['slots', 'layout', 'locale'] as const
 
 const WORKSPACE_HUB_PANEL_ID = 'workspace-hub' as MainPanelId
+const SIBLING_ACTIVITY_ID = 'workspace-hub-siblings' as const
 
 function WorkspaceHubSidebarIcon({ size }: PropsRuntime<'sidebar.panellist'>) {
   return createElement(IconLayersOutlineRegular, { size })
+}
+
+function SiblingActivityIcon() {
+  return createElement(IconLayersOutlineRegular, { size: 16 })
 }
 
 interface UiWorkspaceLike {
@@ -31,37 +43,103 @@ interface SidebarRightLike {
   openResource?: (address: string, options?: { destination?: 'sidebar' }) => void
 }
 
+interface DshSessionPanelActivityItemLike {
+  readonly id: string
+  readonly status: 'running' | 'attention' | 'waiting' | 'done' | 'failed' | 'canceled' | 'inactive'
+  readonly text: string
+  readonly time?: number | string | null | undefined
+  readonly action?: { readonly kind: 'goto'; readonly onClick: () => void }
+  readonly details?: { readonly title?: string; readonly description?: readonly string[] }
+}
+
+interface DshSessionPanelActivitiesLike {
+  register(activity: {
+    readonly id: string
+    readonly title: () => string
+    readonly order?: number
+    readonly showOnIsland?: boolean
+    readonly observe: (sessionId: string) => {
+      getSnapshot(): readonly DshSessionPanelActivityItemLike[]
+      subscribe(listener: () => void): () => void
+    }
+  }): () => void
+}
+
+interface ClientScopeLike {
+  get(key: string): unknown
+  effect(fn: () => (() => void) | void, label?: string): () => void
+}
+
+interface ClientContextLike extends ClientScopeLike {
+  locale: {
+    register(ns: string, dicts: Record<string, Record<string, string>>): () => void
+    bind(ns: string): (key: string, params?: Record<string, string | number>) => string
+  }
+  slots: {
+    inject(slotName: string, callback: () => () => void): () => void
+    register(options: Record<string, unknown>, component: unknown): () => void
+  }
+  layout: {
+    panelInfo?: {
+      getSnapshot(): { readonly activePanelId: MainPanelId | null }
+      subscribe(listener: () => void): () => void
+    }
+    selectPanel(panelId: MainPanelId | null): void
+  }
+  inject?: (deps: readonly string[], callback: (scope: ClientScopeLike) => void) => unknown
+}
+
+const EMPTY_ACTIVITY_ITEMS: readonly DshSessionPanelActivityItemLike[] = Object.freeze([])
+
+const ACTIVITY_PRIORITY: Readonly<Record<'attention' | 'failed' | 'running', number>> = {
+  attention: 0,
+  failed: 1,
+  running: 2,
+}
+
+function isIslandActiveStatus(
+  status: SessionLiveStatusKind,
+): status is 'attention' | 'failed' | 'running' {
+  return status === 'attention' || status === 'failed' || status === 'running'
+}
+
+function areActivityListsEqual(
+  prev: readonly DshSessionPanelActivityItemLike[],
+  next: readonly DshSessionPanelActivityItemLike[],
+): boolean {
+  if (prev === next) return true
+  if (prev.length !== next.length) return false
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i]
+    const b = next[i]
+    if (a === undefined || b === undefined) return false
+    if (a.id !== b.id || a.status !== b.status || a.text !== b.text || a.time !== b.time) {
+      return false
+    }
+  }
+  return true
+}
+
 /**
  * Browser client entry for `@laoyuehanni/dsh-workspace-hub`.
  * Export discipline: never exports `Config` schema so the host accepts the client bundle cleanly.
  */
 export function apply(ctx: ClientContext): void {
-  const clientCtx = ctx as unknown as {
-    locale: {
-      register(ns: string, dicts: Record<string, Record<string, string>>): () => void
-      bind(ns: string): (key: string, params?: Record<string, string | number>) => string
-    }
-    slots: {
-      inject(slotName: string, callback: () => () => void): () => void
-      register(options: Record<string, unknown>, component: unknown): () => void
-    }
-    layout: {
-      panelInfo?: {
-        getSnapshot(): { readonly activePanelId: MainPanelId | null }
-        subscribe(listener: () => void): () => void
-      }
-      selectPanel(panelId: MainPanelId | null): void
-    }
-    get(key: string): unknown
-    effect(fn: () => (() => void) | void, label?: string): () => void
-  }
+  const clientCtx = ctx as unknown as ClientContextLike
 
   clientCtx.effect(
     () => clientCtx.locale.register(NS, { zh, en }),
     'workspace-hub: register locale dictionaries',
   )
 
-  const t = clientCtx.locale.bind(NS)
+  const rawT = clientCtx.locale.bind(NS)
+  const tr = createTranslator(rawT)
+
+  const hubStore = new HubClientStore()
+  clientCtx.effect(
+    () => hubStore.start(),
+    'workspace-hub: start hub store & SSE stream',
+  )
 
   // Guard against DSH host `ui-workspace` switching `activePanelId` to `null`
   // when archiving sessions that happen to include the previously selected session.
@@ -97,6 +175,13 @@ export function apply(ctx: ClientContext): void {
     }
   }
 
+  const openWorkbenchRequirement = (panelId: string, requirementId: string): void => {
+    hubStore.selectPanel(panelId)
+    hubStore.selectRequirement(requirementId)
+    hubStore.setActiveView('cockpit')
+    clientCtx.layout.selectPanel(WORKSPACE_HUB_PANEL_ID)
+  }
+
   // `ctx.sidebarRight` requires an on-screen Session (`mounted !== undefined`).
   // Switch back to the target Session first, then open the file resource once mounted.
   const openFileInSessionSidebar = (sessionId: string, absolutePath: string): void => {
@@ -125,6 +210,24 @@ export function apply(ctx: ClientContext): void {
     return uiWorkspace?.pickDirectory?.() ?? Promise.resolve(null)
   }
 
+  // Optional bridge 1: DSH 0.4 `uiSession:sessionStatus` for live AttentionBar & status dots.
+  if (typeof clientCtx.inject === 'function') {
+    try {
+      clientCtx.inject(['uiSession', 'uiSession:sessionStatus'], (scope) => {
+        const svc = scope.get('uiSession:sessionStatus') as DshSessionStatusServiceLike | undefined
+        if (svc === undefined || typeof svc.getSnapshot !== 'function' || typeof svc.subscribe !== 'function') {
+          return
+        }
+        scope.effect(
+          () => hubStore.bindDshSessionStatus(svc),
+          'workspace-hub: bridge uiSession:sessionStatus',
+        )
+      })
+    } catch {
+      // Optional service absent in this host build; store degrades to Host runtime active status.
+    }
+  }
+
   // Pair 1: Top-level sidebar navigation row (peer to Plugins & Automation tasks).
   clientCtx.slots.inject('sidebar.panellist', () =>
     clientCtx.slots.register({
@@ -132,7 +235,7 @@ export function apply(ctx: ClientContext): void {
       id: WORKSPACE_HUB_PANEL_ID,
       order: 20,
       locale: NS,
-      label: () => t('sidebar.label'),
+      label: () => rawT('sidebar.label'),
     }, WorkspaceHubSidebarIcon),
   )
 
@@ -143,11 +246,150 @@ export function apply(ctx: ClientContext): void {
       key: WORKSPACE_HUB_PANEL_ID,
       locale: NS,
       inject: () => ({
+        store: hubStore,
         openSession,
         openFileInSessionSidebar,
         pickDirectory,
         stayOnWorkbenchBriefly,
       }),
-    }, WorkbenchPage),
+    }, WorkbenchShell),
   )
+
+  // Optional slot 3: Chat Session Panel requirement context card (`ui-session-panel`).
+  try {
+    clientCtx.slots.inject('conversation.session.panel.section', () =>
+      clientCtx.slots.register({
+        name: 'conversation.session.panel.section',
+        id: WORKSPACE_HUB_PANEL_ID,
+        order: 50,
+        locale: NS,
+        label: () => rawT('chatPanel.title'),
+        inject: () => ({
+          store: hubStore,
+          openSession,
+          openWorkbenchRequirement,
+          openFileInSessionSidebar,
+        }),
+      }, ChatRequirementCard),
+    )
+  } catch {
+    // Optional `ui-session-panel` slot absent in host build; degrade silently.
+  }
+
+  // Optional bridge 4: Session Dynamic Island activity observer (`sessionPanelActivities`) + 16px icon.
+  try {
+    clientCtx.slots.inject('conversation.session.panel.activity.icon', () =>
+      clientCtx.slots.register({
+        name: 'conversation.session.panel.activity.icon',
+        key: SIBLING_ACTIVITY_ID,
+      }, SiblingActivityIcon),
+    )
+  } catch {
+    // Optional activity icon slot absent; degrade silently.
+  }
+
+  if (typeof clientCtx.inject === 'function') {
+    try {
+      clientCtx.inject(['sessionPanelActivities'], (scope) => {
+        const activities = scope.get('sessionPanelActivities') as DshSessionPanelActivitiesLike | undefined
+        if (activities === undefined || typeof activities.register !== 'function') {
+          return
+        }
+
+        const buildSiblingItems = (sessionId: string): readonly DshSessionPanelActivityItemLike[] => {
+          const snapshot = hubStore.getSnapshot().snapshot
+          if (snapshot === null) return EMPTY_ACTIVITY_ITEMS
+
+          const currentRecord = snapshot.sessions[sessionId]
+          const requirementId = currentRecord?.requirementId
+          if (requirementId === undefined) return EMPTY_ACTIVITY_ITEMS
+
+          const requirement = snapshot.requirements.find(req => req.id === requirementId)
+          const rawSiblings = Object.values(snapshot.sessions).filter(
+            item => item.requirementId === requirementId && item.sessionId !== sessionId,
+          )
+          const visibleSiblings = filterVisibleSessions(rawSiblings, snapshot.sessionRuntime)
+
+          const activeEntries: Array<{
+            priority: number
+            item: DshSessionPanelActivityItemLike
+          }> = []
+
+          for (const sib of visibleSiblings) {
+            const runtime = snapshot.sessionRuntime[sib.sessionId]
+            if (runtime?.archived === true) continue
+
+            const liveStatus = hubStore.getSessionLiveStatus(sib.sessionId)
+            if (!isIslandActiveStatus(liveStatus)) continue
+
+            const title = runtime?.title ?? sib.sessionId
+            const textKey: LocaleKey = liveStatus === 'attention'
+              ? 'activity.siblingAttention'
+              : liveStatus === 'failed'
+                ? 'activity.siblingFailed'
+                : 'activity.siblingRunning'
+            const roleLabel = tr(`session.role.${sib.role}` as LocaleKey)
+            const description: string[] = requirement !== undefined
+              ? [requirement.title, roleLabel]
+              : [roleLabel]
+
+            activeEntries.push({
+              priority: ACTIVITY_PRIORITY[liveStatus],
+              item: {
+                id: sib.sessionId,
+                status: liveStatus,
+                text: tr(textKey, { title }),
+                time: runtime?.updatedAt ?? sib.boundAt,
+                action: {
+                  kind: 'goto',
+                  onClick: () => openSession(sib.sessionId),
+                },
+                details: {
+                  title,
+                  description,
+                },
+              },
+            })
+          }
+
+          if (activeEntries.length === 0) return EMPTY_ACTIVITY_ITEMS
+
+          activeEntries.sort((a, b) => a.priority - b.priority || a.item.id.localeCompare(b.item.id))
+          return activeEntries.map(entry => entry.item)
+        }
+
+        scope.effect(
+          () => activities.register({
+            id: SIBLING_ACTIVITY_ID,
+            title: () => tr('activity.title'),
+            order: 260,
+            showOnIsland: true,
+            observe: (sessionId: string) => {
+              let cached: readonly DshSessionPanelActivityItemLike[] = buildSiblingItems(sessionId)
+              const refreshCache = (): boolean => {
+                const next = buildSiblingItems(sessionId)
+                if (areActivityListsEqual(cached, next)) return false
+                cached = next
+                return true
+              }
+              return {
+                getSnapshot: () => {
+                  refreshCache()
+                  return cached
+                },
+                subscribe: (listener: () => void) => hubStore.subscribe(() => {
+                  if (refreshCache()) {
+                    listener()
+                  }
+                }),
+              }
+            },
+          }),
+          'workspace-hub: register sessionPanelActivities sibling observer',
+        )
+      })
+    } catch {
+      // Optional `sessionPanelActivities` service absent; degrade silently.
+    }
+  }
 }

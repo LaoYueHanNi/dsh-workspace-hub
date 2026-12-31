@@ -1,0 +1,356 @@
+import { describe, expect, it } from 'vitest'
+import type {
+  DshHostContextLike,
+  DshPromptAssembleContextLike,
+  DshSystemPromptServiceLike,
+  RegistrySnapshot,
+  RegistryStoreLike,
+  TaskStoreLike,
+} from '../src/host/contracts.ts'
+import {
+  NAMING_RULE_CONTEXT_NAME,
+  registerPromptHooks,
+  resolveNamingRuleContext,
+  resolveSessionMainlineContext,
+  SESSION_MAINLINE_CONTEXT_NAME,
+} from '../src/host/prompt-hook.ts'
+import {
+  HUB_SCHEMA_VERSION,
+  type RequirementTaskSummary,
+  type WorkTask,
+} from '../src/shared/types.ts'
+
+function createFakeStores(options: {
+  namingRule?: string
+  tasks?: WorkTask[]
+  summary?: RequirementTaskSummary
+} = {}): {
+  registry: RegistryStoreLike
+  taskStore: TaskStoreLike
+  setNamingRule: (rule: string) => void
+} {
+  let namingRule = options.namingRule ?? 'Use format {{YYYY-MM-DD}}-<module>-<slug>.'
+  const tasks: WorkTask[] = options.tasks ?? [
+    {
+      id: 'T-1',
+      requirementId: 'req_1',
+      revision: 3,
+      title: 'Implement OAuth callback handler',
+      description: 'Handle PKCE exchange and persist refresh token securely.',
+      status: 'in_progress',
+      priority: 'high',
+      projectId: 'p1',
+      blockedBy: [],
+      writeScopes: ['src/auth/callback.ts', 'tests/auth/'],
+      acceptanceCriteria: [
+        { text: 'Exchange authorization code with PKCE verifier', done: true },
+        { text: 'Reject mismatched state parameter with 400', done: false },
+        { text: 'Add unit tests covering expired codes', done: false },
+      ],
+      sessionIds: ['s_focus', 's_derived_task'],
+      createdAt: 1,
+      updatedAt: 2,
+    },
+  ]
+  const summary: RequirementTaskSummary = options.summary ?? {
+    total: 5,
+    pending: 2,
+    ready: 1,
+    inProgress: 1,
+    inReview: 0,
+    done: 1,
+    blocked: 1,
+    canceled: 0,
+  }
+
+  const getSnapshot = (): RegistrySnapshot => ({
+    version: HUB_SCHEMA_VERSION,
+    panels: [
+      {
+        id: 'panel_1',
+        name: 'Weather Platform',
+        panelRoot: '/panels/weather',
+        projects: [
+          { id: 'p1', name: 'weather-web', path: '/repos/weather-web' },
+          { id: 'p2', name: 'weather-api', path: '/repos/weather-api' },
+        ],
+        namingRule,
+        wipLimit: 3,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ],
+    requirements: [
+      {
+        id: 'req_1',
+        panelId: 'panel_1',
+        title: 'Alert Subscription V2',
+        status: 'in_progress',
+        priority: 'high',
+        dirPath: '/panels/weather/2026-12-31-alert-v2',
+        workspaceId: 'ws_req_1',
+        projects: [
+          {
+            projectId: 'p1',
+            nameSnapshot: 'weather-web',
+            repoPath: '/repos/weather-web',
+            mountedPath: '/repos/weather-web/.wt/alert',
+            worktree: {
+              path: '/repos/weather-web/.wt/alert',
+              branch: 'feat/alert-v2',
+              baseBranch: 'main',
+              createdByHub: true,
+            },
+          },
+          {
+            projectId: 'p2',
+            nameSnapshot: 'weather-api',
+            repoPath: '/repos/weather-api',
+            mountedPath: '/repos/weather-api',
+          },
+        ],
+        worktreeMode: { enabled: true, defaultBranch: 'feat/alert-v2' },
+        planArtifacts: [],
+        createdAt: 1,
+        updatedAt: 2,
+      },
+    ],
+    sessions: {
+      s_disc: {
+        sessionId: 's_disc',
+        scope: 'panel-discussion',
+        panelId: 'panel_1',
+        role: 'discussion',
+        source: 'hub-ui',
+        boundAt: 1,
+      },
+      s_coord: {
+        sessionId: 's_coord',
+        scope: 'requirement',
+        panelId: 'panel_1',
+        requirementId: 'req_1',
+        role: 'coordinator',
+        source: 'hub-ui',
+        boundAt: 2,
+      },
+      s_focus: {
+        sessionId: 's_focus',
+        scope: 'requirement',
+        panelId: 'panel_1',
+        requirementId: 'req_1',
+        role: 'project-focus',
+        projectId: 'p1',
+        taskId: 'T-1',
+        source: 'task-dispatch',
+        boundAt: 3,
+      },
+      s_focus_no_task: {
+        sessionId: 's_focus_no_task',
+        scope: 'requirement',
+        panelId: 'panel_1',
+        requirementId: 'req_1',
+        role: 'project-focus',
+        projectId: 'p2',
+        source: 'hub-ui',
+        boundAt: 4,
+      },
+      s_derived_task: {
+        sessionId: 's_derived_task',
+        scope: 'requirement',
+        panelId: 'panel_1',
+        requirementId: 'req_1',
+        role: 'derived',
+        projectId: 'p1',
+        taskId: 'T-1',
+        parentSessionId: 's_coord',
+        source: 'session-tools-event',
+        boundAt: 5,
+      },
+      s_derived_plain: {
+        sessionId: 's_derived_plain',
+        scope: 'requirement',
+        panelId: 'panel_1',
+        requirementId: 'req_1',
+        role: 'derived',
+        parentSessionId: 's_coord',
+        source: 'session-tools-event',
+        boundAt: 6,
+      },
+    },
+    archiveBatches: [],
+  })
+
+  const registry = {
+    storeDir: '/tmp/store',
+    getSnapshot,
+  } as unknown as RegistryStoreLike
+
+  const taskStore = {
+    getCachedTasks: (reqId: string) => (reqId === 'req_1' ? tasks : undefined),
+    getCachedSummary: (reqId: string): RequirementTaskSummary =>
+      reqId === 'req_1'
+        ? summary
+        : {
+            total: 0,
+            pending: 0,
+            ready: 0,
+            inProgress: 0,
+            inReview: 0,
+            done: 0,
+            blocked: 0,
+            canceled: 0,
+          },
+  } as unknown as TaskStoreLike
+
+  return {
+    registry,
+    taskStore,
+    setNamingRule: (rule: string) => {
+      namingRule = rule
+    },
+  }
+}
+
+describe('V2 prompt-hook: 4-role dynamic context & namingRule injection', () => {
+  it('renders panel-discussion shaping mainline and preserves literal {{placeholders}} in namingRule', () => {
+    const deps = createFakeStores()
+
+    const mainline = resolveSessionMainlineContext(deps, { session: { id: 's_disc' } })
+    expect(mainline).toContain('面板讨论会话主线')
+    expect(mainline).toContain('panel_overview')
+    expect(mainline).toContain('requirement_create')
+    expect(mainline).toContain('task_upsert')
+    expect(mainline).toContain('严禁直接修改业务代码')
+
+    const naming = resolveNamingRuleContext(deps.registry, { session: { id: 's_disc' } })
+    expect(naming).toContain('面板立项与命名规则')
+    expect(naming).toContain('{{YYYY-MM-DD}}-<module>-<slug>')
+  })
+
+  it('renders requirement coordinator mainline with compact cached task DAG counters (no full task body dump)', () => {
+    const deps = createFakeStores()
+
+    const mainline = resolveSessionMainlineContext(deps, { session: { id: 's_coord' } })
+    expect(mainline).toContain('需求统筹会话主线')
+    expect(mainline).toContain('Alert Subscription V2')
+    expect(mainline).toContain('总计 5')
+    expect(mainline).toContain('Ready 1')
+    expect(mainline).toContain('进行中 1')
+    expect(mainline).toContain('阻塞 1')
+    expect(mainline).toContain('已完成 1')
+    expect(mainline).toContain('feat/alert-v2')
+    // Must stay compact and never dump individual task long descriptions into coordinator prompt.
+    expect(mainline).not.toContain('Handle PKCE exchange and persist refresh token securely.')
+
+    const naming = resolveNamingRuleContext(deps.registry, { session: { id: 's_coord' } })
+    expect(naming).toContain('面板命名规则参考')
+    expect(naming).toContain('{{YYYY-MM-DD}}-<module>-<slug>')
+  })
+
+  it('renders project-focus contract with bound WorkTask details, unfinished criteria, writeScopes, and task_handoff rule', () => {
+    const deps = createFakeStores()
+
+    const withTask = resolveSessionMainlineContext(deps, { session: { id: 's_focus' } })
+    expect(withTask).toContain('项目聚焦契约')
+    expect(withTask).toContain('Alert Subscription V2')
+    expect(withTask).toContain('/panels/weather/2026-12-31-alert-v2')
+    expect(withTask).toContain('weather-web')
+    expect(withTask).toContain('/repos/weather-web/.wt/alert')
+    expect(withTask).toContain('T-1')
+    expect(withTask).toContain('Implement OAuth callback handler')
+    expect(withTask).toContain('Handle PKCE exchange and persist refresh token securely.')
+    expect(withTask).toContain('[1] Reject mismatched state parameter with 400')
+    expect(withTask).toContain('[2] Add unit tests covering expired codes')
+    // Already completed criterion [0] should not appear under unfinished criteria.
+    expect(withTask).not.toContain('[0] Exchange authorization code')
+    expect(withTask).toContain('src/auth/callback.ts')
+    expect(withTask).toContain('task_handoff')
+
+    const withoutTask = resolveSessionMainlineContext(deps, { session: { id: 's_focus_no_task' } })
+    expect(withoutTask).toContain('项目聚焦契约')
+    expect(withoutTask).toContain('weather-api')
+    expect(withoutTask).toContain('task_handoff')
+
+    // Naming rule is never injected into project-focus sessions.
+    expect(resolveNamingRuleContext(deps.registry, { session: { id: 's_focus' } })).toBe('')
+  })
+
+  it('renders V2 derived session contract header both with and without bound taskId', () => {
+    const deps = createFakeStores()
+
+    const derivedWithTask = resolveSessionMainlineContext(deps, { session: { id: 's_derived_task' } })
+    expect(derivedWithTask).toContain('派生任务契约')
+    expect(derivedWithTask).toContain('req_1')
+    expect(derivedWithTask).toContain('/panels/weather/2026-12-31-alert-v2')
+    expect(derivedWithTask).toContain('weather-web')
+    expect(derivedWithTask).toContain('T-1')
+    expect(derivedWithTask).toContain('Implement OAuth callback handler')
+    expect(derivedWithTask).toContain('[1] Reject mismatched state parameter with 400')
+    expect(derivedWithTask).toContain('src/auth/callback.ts')
+    expect(derivedWithTask).toContain('task_handoff')
+
+    const derivedPlain = resolveSessionMainlineContext(deps, { session: { id: 's_derived_plain' } })
+    expect(derivedPlain).toContain('派生任务契约')
+    expect(derivedPlain).toContain('Alert Subscription V2')
+    expect(derivedPlain).toContain('/panels/weather/2026-12-31-alert-v2')
+    expect(derivedPlain).toContain('task_handoff')
+    expect(derivedPlain).not.toContain('Implement OAuth callback handler')
+
+    // Naming rule is never injected into derived or unbound sessions.
+    expect(resolveNamingRuleContext(deps.registry, { session: { id: 's_derived_task' } })).toBe('')
+    expect(resolveNamingRuleContext(deps.registry, { session: { id: 's_unbound' } })).toBe('')
+    expect(resolveSessionMainlineContext(deps, { session: { id: 's_unbound' } })).toBe('')
+  })
+
+  it('registers both providers via ctx.inject with interpolate: false and disposes cleanly', () => {
+    const deps = createFakeStores({ namingRule: 'Rule V1 {{raw}}' })
+    const registered: Array<{
+      name: string
+      order: number
+      interpolate?: boolean
+      text: (ctx: DshPromptAssembleContextLike) => string
+    }> = []
+    const disposedNames: string[] = []
+
+    const systemPrompt: DshSystemPromptServiceLike = {
+      context(def) {
+        registered.push(def)
+        return () => {
+          disposedNames.push(def.name)
+        }
+      },
+    }
+
+    const fakeCtx = {
+      get: (key: string) => (key === 'systemPrompt' ? systemPrompt : undefined),
+      effect: (fn: () => (() => void) | void) => {
+        const clean = fn()
+        return () => {
+          clean?.()
+        }
+      },
+      inject: (depNames: readonly string[], cb: (scope: DshHostContextLike) => void) => {
+        if (depNames.includes('systemPrompt')) {
+          cb(fakeCtx)
+        }
+      },
+    } as unknown as DshHostContextLike
+
+    const dispose = registerPromptHooks(fakeCtx, deps)
+
+    expect(registered.map(r => r.name)).toEqual([
+      SESSION_MAINLINE_CONTEXT_NAME,
+      NAMING_RULE_CONTEXT_NAME,
+    ])
+    expect(registered.every(r => r.interpolate === false)).toBe(true)
+
+    expect(registered[1]!.text({ agent: { id: 'a1', session: { id: 's_disc' } } })).toContain('Rule V1 {{raw}}')
+
+    deps.setNamingRule('   ')
+    expect(registered[1]!.text({ session: { id: 's_disc' } })).toBe('')
+    expect(registered[0]!.text({ session: { id: 's_disc' } })).toContain('面板讨论会话主线')
+
+    dispose()
+    expect(disposedNames).toEqual([NAMING_RULE_CONTEXT_NAME, SESSION_MAINLINE_CONTEXT_NAME])
+  })
+})

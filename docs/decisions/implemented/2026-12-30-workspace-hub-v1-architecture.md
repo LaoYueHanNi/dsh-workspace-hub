@@ -8,6 +8,9 @@ Status: implemented
 
 ## Decision
 
+> [!NOTE]
+> 本决策中的单文件 `store.json` 持久化、仅二态需求模型、`AGENTS.md` 写入易变状态以及仅含 `GET /api/workspace-hub/state` 的 V1 同步机制，已于 2026-12-31 由 [DR: Workspace Hub V2 架构重构](../implemented/2026-12-31-workspace-hub-v2-architecture.md) 取代。纯 DSH `^0.4.0-rc.1` 架构、共享 `/api` Fetch 通道、零大包原生 SVG Mermaid 渲染器与三件套零强依赖软联动契约仍继续生效。
+
 1. **纯面向 DSH `^0.4.0-rc.1` 架构**：依托 0.4 原生多目录 `EnvironmentStore`（`setResources` / `mainDirectory` / `unavailable`），不维护 0.3 过渡兼容代码；面板与子项目池零入侵维护在 `$DSH_HOME/workspace-hub/store.json`（原子写 + `.bak` 回退 + 串行写队列），仅在创建需求时懒建 1 个多目录工作区。
 2. **上下文与命名规则双轨分离**：因 DSH 0.4 多目录工作区仅加载主目录 `AGENTS.md`，由 `agents-md.ts` 通过成对受控标记同步面板根目录与需求目录 `AGENTS.md`（并提示 Agent 改动子仓前读取对应子仓 `AGENTS.md`）；面板自然语言 `namingRule` 不落盘，通过 `ctx.systemPrompt.context(...)` 动态注入，遵守 `Model-visible ⟺ logged` 且保护 KV Cache 前缀。
 3. **Host-Client 走 `ctx.connection.fetch.register('/api/workspace-hub/rpc')`**：挂在共享 `/api` 通道，天然兼容 Web HTTP 与 Electron Desktop IPC，并由宿主强制校验 `peer.principal.kind === 'owner'`；另保留只读 `GET /api/workspace-hub/state`。

@@ -1,28 +1,38 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { join, relative } from 'node:path'
-import type { ProductPanel, Requirement } from '../types.ts'
+import { join } from 'node:path'
+import type { ProductPanel, Requirement } from '../shared/types.ts'
+import type { AgentsMdSyncLike, ManagedBlockUpsertResult } from './contracts.ts'
 
-export const MANAGED_BLOCK_BEGIN = '<!-- dsh-workspace-hub:begin -->'
-export const MANAGED_BLOCK_END = '<!-- dsh-workspace-hub:end -->'
+export const MANAGED_BEGIN = '<!-- dsh-workspace-hub:begin -->'
+export const MANAGED_END = '<!-- dsh-workspace-hub:end -->'
 
-export type ManagedBlockUpsertResult =
-  | { status: 'created' | 'updated' | 'appended'; content: string }
-  | { status: 'skipped-malformed-markers'; warning: string }
+/** Back-compat aliases for marker constants. */
+export const MANAGED_BLOCK_BEGIN = MANAGED_BEGIN
+export const MANAGED_BLOCK_END = MANAGED_END
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function escapeCell(value: string): string {
+  return value.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ')
+}
 
 /**
  * Idempotently upsert the controlled marker block while preserving every byte
- * outside the markers untouched. Aborts safely when markers are incomplete or malformed.
+ * outside the markers untouched. Aborts safely when markers are incomplete,
+ * duplicated, or inverted.
  */
 export function upsertManagedBlock(existing: string | null, innerMarkdown: string): ManagedBlockUpsertResult {
   const normalizedInner = innerMarkdown.trim()
-  const block = `${MANAGED_BLOCK_BEGIN}\n${normalizedInner}\n${MANAGED_BLOCK_END}`
+  const block = `${MANAGED_BEGIN}\n${normalizedInner}\n${MANAGED_END}`
 
   if (existing === null) {
     return { status: 'created', content: `${block}\n` }
   }
 
-  const beginMatches = [...existing.matchAll(new RegExp(escapeRegExp(MANAGED_BLOCK_BEGIN), 'g'))]
-  const endMatches = [...existing.matchAll(new RegExp(escapeRegExp(MANAGED_BLOCK_END), 'g'))]
+  const beginMatches = [...existing.matchAll(new RegExp(escapeRegExp(MANAGED_BEGIN), 'g'))]
+  const endMatches = [...existing.matchAll(new RegExp(escapeRegExp(MANAGED_END), 'g'))]
 
   if (beginMatches.length === 0 && endMatches.length === 0) {
     if (existing.length === 0) {
@@ -53,26 +63,21 @@ export function upsertManagedBlock(existing: string | null, innerMarkdown: strin
   }
 
   const before = existing.slice(0, beginIndex)
-  const after = existing.slice(endIndex + MANAGED_BLOCK_END.length)
+  const after = existing.slice(endIndex + MANAGED_END.length)
   return {
     status: 'updated',
     content: `${before}${block}${after}`,
   }
 }
 
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
-function escapeCell(value: string): string {
-  return value.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ')
-}
-
 /**
- * Render the controlled block for `panelRoot/AGENTS.md`.
- * Invariant: `panel.namingRule` is NEVER written here; it is injected dynamically at runtime.
+ * Render the slim V2 controlled block for `panelRoot/AGENTS.md`.
+ * Invariants:
+ * - Contains only stable panel identity, pre-registered project pool, and tool guidance.
+ * - NEVER writes `panel.namingRule` (injected dynamically at runtime via `systemPrompt.context`).
+ * - NEVER writes volatile requirement lists or requirement statuses.
  */
-export function renderPanelAgentsBlock(panel: ProductPanel, activeRequirements: readonly Requirement[]): string {
+export function renderPanelAgentsBlock(panel: ProductPanel): string {
   const lines: string[] = [
     `## Workspace Hub · 产品面板：${panel.name}`,
     '',
@@ -97,37 +102,23 @@ export function renderPanelAgentsBlock(panel: ProductPanel, activeRequirements: 
     }
   }
 
-  lines.push('', '### 进行中的需求', '')
-  if (activeRequirements.length === 0) {
-    lines.push('_当前没有进行中的需求。_')
-  } else {
-    lines.push('| 需求 ID | 标题 | 目录相对路径 | 关联子项目 |')
-    lines.push('| --- | --- | --- | --- |')
-    for (const req of activeRequirements) {
-      const rel = relative(panel.panelRoot, req.dirPath).replace(/\\/g, '/') || '.'
-      const projNames = req.projects.length > 0
-        ? req.projects.map(p => p.nameSnapshot).join(', ')
-        : '-'
-      lines.push(
-        `| \`${escapeCell(req.id)}\` | ${escapeCell(req.title)} | \`${escapeCell(rel)}\` | ${escapeCell(projNames)} |`,
-      )
-    }
-  }
-
   lines.push(
     '',
     '### Agent 工具指引',
     '',
-    '- 可调用 `panel_overview` 查看面板、子项目池、需求与会话结构。',
-    '- 可调用 `requirement_create` / `requirement_update` / `requirement_session_bind` 管理需求工作区与会话归属。',
+    '- 调用 `panel_overview` 查看面板、子项目池、活跃需求、任务计数与跨仓碰撞状态。',
+    '- 调用 `requirement_create` / `requirement_update` / `requirement_session_bind` 管理需求工作区与会话归属。',
+    '- 调用 `task_ready` / `task_upsert` / `task_handoff` 维护需求级任务 DAG（`.workspace-hub/tasks.jsonl`）。',
   )
   return lines.join('\n')
 }
 
 /**
- * Render the controlled block for `<reqDir>/AGENTS.md`.
- * Explicitly reminds the Agent to inspect each attached sub-project's own AGENTS.md before editing,
- * because DSH 0.4 only auto-loads AGENTS.md from the main directory.
+ * Render the slim V2 controlled block for `<reqDir>/AGENTS.md`.
+ * Invariants:
+ * - Contains only stable requirement identity, attached sub-project mount table,
+ *   sub-project `AGENTS.md` reminder, and `.workspace-hub/tasks.jsonl` tool guidance.
+ * - NEVER writes volatile `req.status` to avoid noisy Git diffs and KV-cache churn.
  */
 export function renderRequirementAgentsBlock(panel: ProductPanel, req: Requirement): string {
   const lines: string[] = [
@@ -135,7 +126,6 @@ export function renderRequirementAgentsBlock(panel: ProductPanel, req: Requireme
     '',
     `- **所属产品面板**：${panel.name} (\`${panel.id}\`)`,
     `- **需求 ID**：\`${req.id}\``,
-    `- **需求状态**：\`${req.status}\``,
     `- **公共产物目录（主目录）**：\`${req.dirPath}\``,
   ]
   if (req.description !== undefined && req.description.trim() !== '') {
@@ -166,11 +156,11 @@ export function renderRequirementAgentsBlock(panel: ProductPanel, req: Requireme
 
   lines.push(
     '',
-    '### 跨仓规范与公共产物约定',
+    '### 跨仓规范与任务协作约定',
     '',
     '- **附属子项目规范提示**：DSH 0.4 多目录工作区仅自动加载当前主目录的 `AGENTS.md`。在修改任一附属子项目代码前，请先查阅对应挂载目录下的 `AGENTS.md`（若存在）以遵守该仓库独立规范。',
-    '- **公共产物落盘**：PRD、接口契约、联调记录等跨仓公共文档默认保存于当前需求目录（主目录）。',
-    '- **流程图与甘特图**：若产出跨项目 Mermaid 流程图（`flowchart`）或排期甘特图（`gantt`），建议保存为 `.mmd` 或 `.md` 文件并调用 `requirement_update` 登记至 `planArtifacts`，即可在 Workspace Hub 流程图视图中直接可视化预览。',
+    '- **任务图真相源**：本需求的结构化任务 DAG 存储于 `.workspace-hub/tasks.jsonl`，请优先通过 `task_ready`、`task_upsert` 与 `task_handoff` 读写任务依赖、认领状态与结构化交付回执，避免手改 JSONL。',
+    '- **公共产物落盘**：PRD、接口契约、联调记录与静态 Mermaid 图表默认保存于当前需求目录（主目录）。',
   )
   return lines.join('\n')
 }
@@ -199,21 +189,24 @@ async function writeControlledAgentsMd(
   return result
 }
 
-export async function syncPanelAgentsMd(
-  panel: ProductPanel,
-  allRequirements: readonly Requirement[],
-  onWarning?: (msg: string) => void,
-): Promise<ManagedBlockUpsertResult> {
-  const activeReqs = allRequirements.filter(r => r.panelId === panel.id && r.status === 'active')
-  const inner = renderPanelAgentsBlock(panel, activeReqs)
-  return writeControlledAgentsMd(panel.panelRoot, inner, onWarning)
-}
+/**
+ * Slim V2 `AGENTS.md` synchronizer implementing `AgentsMdSyncLike`.
+ */
+export class AgentsMdSync implements AgentsMdSyncLike {
+  async syncPanelAgentsMd(
+    panel: ProductPanel,
+    onWarning?: (msg: string) => void,
+  ): Promise<ManagedBlockUpsertResult> {
+    const inner = renderPanelAgentsBlock(panel)
+    return writeControlledAgentsMd(panel.panelRoot, inner, onWarning)
+  }
 
-export async function syncRequirementAgentsMd(
-  panel: ProductPanel,
-  req: Requirement,
-  onWarning?: (msg: string) => void,
-): Promise<ManagedBlockUpsertResult> {
-  const inner = renderRequirementAgentsBlock(panel, req)
-  return writeControlledAgentsMd(req.dirPath, inner, onWarning)
+  async syncRequirementAgentsMd(
+    panel: ProductPanel,
+    req: Requirement,
+    onWarning?: (msg: string) => void,
+  ): Promise<ManagedBlockUpsertResult> {
+    const inner = renderRequirementAgentsBlock(panel, req)
+    return writeControlledAgentsMd(req.dirPath, inner, onWarning)
+  }
 }

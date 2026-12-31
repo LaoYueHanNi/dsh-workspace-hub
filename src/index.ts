@@ -1,53 +1,49 @@
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import type { GitWorktreeBridgeService } from './types.ts'
-import { resolveStoreDir, StoreManager } from './store.ts'
-import { registerWorkspaceHubTools, type ToolsRegistryLike } from './host/agent-tools.ts'
-import {
-  DshAdapter,
-  type DshAgentRegistryLike,
-  type DshSessionControllerLike,
-  type DshSessionProjectionsLike,
-  type DshSessionQueryLike,
-  type DshSessionStoreLike,
-  type DshSessionTitleLike,
-  type DshWorkingDirectoryLike,
-  type DshWorkspaceRegistryLike,
-} from './host/dsh-adapter.ts'
-import { HubController } from './host/hub-controller.ts'
-import { registerWorkspaceHubPromptHooks, type SystemPromptServiceLike } from './host/prompt-hook.ts'
-import { registerWorkspaceHubRoutes, type ConnectionFetchRegistryLike } from './host/routes.ts'
-import { SessionBridge } from './host/session-bridge.ts'
-import {
-  installWorktreeSandboxGrantHook,
-  isRestrictedSandboxPolicy,
-  WorktreeBridge,
-  type SandboxPolicyLike,
-} from './host/worktree-bridge.ts'
+import { AgentsMdSync } from './host/agents-md.ts'
+import { createAgentTools, registerAgentTools } from './host/agent-tools.ts'
+import { ArtifactsService } from './host/artifacts.ts'
+import { handleHubCommand, handleTaskCommand, registerSlashCommands } from './host/commands.ts'
+import type { DshHostContextLike } from './host/contracts.ts'
+import { HubEventBus } from './host/event-bus.ts'
+import { registerPromptHooks } from './host/prompt-hook.ts'
+import { registerHubRoutes } from './host/routes.ts'
+import { createHubRuntimeServices } from './host/services/hub-runtime.ts'
+import { RegistryStore } from './host/storage/registry-store.ts'
+import { TaskStore } from './host/storage/task-store.ts'
+import { installWorktreeSandboxAccess } from './host/worktree-bridge.ts'
 
-export * from './types.ts'
-export { StoreManager, resolveStoreDir, SessionOwnershipConflictError } from './store.ts'
-export { DshAdapter } from './host/dsh-adapter.ts'
-export { HubController } from './host/hub-controller.ts'
-export { WorktreeBridge, WorktreeServiceUnavailableError } from './host/worktree-bridge.ts'
-export { SessionBridge, extractSenderSessionIdFromEnvelope, SESSION_TOOLS_ENVELOPE_RE } from './host/session-bridge.ts'
+export * from './shared/types.ts'
+export * from './host/errors.ts'
+export * from './host/event-bus.ts'
+export * from './host/contracts.ts'
 export {
-  MANAGED_BLOCK_BEGIN,
-  MANAGED_BLOCK_END,
-  upsertManagedBlock,
-  renderPanelAgentsBlock,
-  renderRequirementAgentsBlock,
-  syncPanelAgentsMd,
-  syncRequirementAgentsMd,
-} from './host/agents-md.ts'
-export {
-  resolveNamingRuleContext,
+  SESSION_MAINLINE_CONTEXT_NAME,
+  SESSION_MAINLINE_CONTEXT_ORDER,
+  NAMING_RULE_CONTEXT_NAME,
+  NAMING_RULE_CONTEXT_ORDER,
   buildNamingRulePromptText,
-  registerNamingRulePromptHook,
-  resolveSessionMainlineContext,
   buildPanelDiscussionMainlinePromptText,
-  registerWorkspaceHubPromptHooks,
+  buildRequirementCoordinatorPromptText,
+  buildProjectFocusPromptText,
+  buildDerivedSessionPromptText,
+  resolveSessionMainlineContext,
+  resolveNamingRuleContext,
+  registerPromptProvidersOnService,
+  registerPromptHooks,
 } from './host/prompt-hook.ts'
+export { createAgentTools, registerAgentTools }
+export { handleHubCommand, handleTaskCommand, registerSlashCommands }
+export {
+  SSE_HEARTBEAT_INTERVAL_MS,
+  dispatchHubRpc,
+  handleRpcRequest,
+  createEventsResponse,
+  registerHubRoutesOnFetch,
+  registerHubRoutes,
+} from './host/routes.ts'
 
 export const name = 'workspace-hub'
 
@@ -57,26 +53,47 @@ export interface WorkspaceHubConfig {
   storeDir?: string
 }
 
+export interface StoreDirOptions {
+  configuredDir?: string
+  profileHome?: string
+  env?: NodeJS.ProcessEnv
+}
+
 /** Native Schemastery config schema required by DSH 0.4 plugin config validation. */
 export const Config = z.object({
-  storeDir: z.string().description('Custom directory for Workspace Hub ledger storage (defaults to $DSH_HOME/workspace-hub).'),
+  storeDir: z.string().description(
+    'Custom directory for Workspace Hub ledger storage (defaults to $DSH_HOME/workspace-hub).',
+  ),
 })
 
-interface HostContextView {
-  readonly workspaceRegistry: DshWorkspaceRegistryLike
-  readonly logger?: { warn?(...args: unknown[]): void; info?(...args: unknown[]): void }
-  readonly profileContext?: { readonly home?: string }
-  get(key: string): unknown
-  on(event: string, listener: (...args: unknown[]) => unknown, options?: { readonly prepend?: boolean }): () => void
-  effect(fn: () => (() => void | Promise<void>) | void, label?: string): () => void
-  inject(deps: readonly string[], callback: (scope: HostContextView) => void): unknown
+/** Resolve Workspace Hub global shard directory (`$DSH_HOME/workspace-hub` by default). */
+export function resolveStoreDir(options: StoreDirOptions = {}): string {
+  const configured = options.configuredDir?.trim()
+  if (configured !== undefined && configured !== '') {
+    return resolve(configured)
+  }
+  const profileHome = options.profileHome?.trim()
+  if (profileHome !== undefined && profileHome !== '') {
+    return join(resolve(profileHome), 'workspace-hub')
+  }
+  const env = options.env ?? process.env
+  const envHome = env.DSH_HOME?.trim()
+  if (envHome !== undefined && envHome !== '') {
+    return join(resolve(envHome), 'workspace-hub')
+  }
+  return join(homedir(), '.dsh', 'workspace-hub')
 }
 
 export async function apply(ctx: Context, config: WorkspaceHubConfig = {}): Promise<void> {
-  const hostCtx = ctx as unknown as HostContextView
+  const hostCtx = ctx as unknown as DshHostContextLike
   const warn = (message: string): void => {
     hostCtx.logger?.warn?.(`[workspace-hub] ${message}`)
   }
+
+  let pluginDisposed = false
+  hostCtx.effect(() => () => {
+    pluginDisposed = true
+  }, 'workspace-hub: lifecycle-guard')
 
   const profileHome = (hostCtx.get('profileContext') as { home?: string } | undefined)?.home
     ?? hostCtx.profileContext?.home
@@ -85,110 +102,78 @@ export async function apply(ctx: Context, config: WorkspaceHubConfig = {}): Prom
     ...(profileHome !== undefined ? { profileHome } : {}),
   })
 
-  const store = new StoreManager({ storeDir, onWarning: warn })
-  await store.load()
-
-  const dsh = new DshAdapter({
-    workspaceRegistry: hostCtx.workspaceRegistry,
-    getSessionController: () => hostCtx.get('sessionController') as DshSessionControllerLike | undefined,
-    getAgents: () => hostCtx.get('agents') as DshAgentRegistryLike | undefined,
-    getSessions: () => hostCtx.get('sessions') as DshSessionStoreLike | undefined,
-    getSessionTitle: () => hostCtx.get('sessionTitle') as DshSessionTitleLike | undefined,
-    getSessionProjections: () => hostCtx.get('sessionProjections') as DshSessionProjectionsLike | undefined,
-    getSessionQuery: () => hostCtx.get('sessionQuery') as DshSessionQueryLike | undefined,
-    getWorkingDirectory: () => hostCtx.get('workingDirectory') as DshWorkingDirectoryLike | undefined,
-    onWarning: warn,
+  const registry = new RegistryStore(storeDir, { onWarning: warn })
+  const taskStore = new TaskStore({ onWarning: warn })
+  const agentsMd = new AgentsMdSync()
+  const artifacts = new ArtifactsService()
+  const eventBus = new HubEventBus({
+    onListenerError: (error) => {
+      warn(`Event bus listener error: ${error instanceof Error ? error.message : String(error)}`)
+    },
   })
 
-  // Track optional gitWorktreeService dynamically (supports hot enable/disable of dsh-git-worktree).
-  let liveWorktreeService: GitWorktreeBridgeService | undefined =
-    hostCtx.get('gitWorktreeService') as GitWorktreeBridgeService | undefined
+  let commandsAvailable = false
 
-  hostCtx.inject(['gitWorktreeService'], (wtCtx) => {
-    liveWorktreeService = wtCtx.get('gitWorktreeService') as GitWorktreeBridgeService | undefined
-    wtCtx.effect(() => () => {
-      liveWorktreeService = undefined
-    }, 'workspace-hub: gitWorktreeService bridge')
+  const { services, sessionBridge } = createHubRuntimeServices({
+    ctx: hostCtx,
+    registry,
+    taskStore,
+    agentsMd,
+    artifacts,
+    eventBus,
+    getCommandsAvailable: () => commandsAvailable,
   })
 
-  const worktree = new WorktreeBridge({
-    getService: () => liveWorktreeService ?? (hostCtx.get('gitWorktreeService') as GitWorktreeBridgeService | undefined),
-    onWarning: warn,
-  })
+  const initialSnapshot = await registry.load()
+  await taskStore.preloadSummaries(initialSnapshot.requirements)
 
-  let sandboxPolicyRef: SandboxPolicyLike | undefined
-  hostCtx.inject(['sandboxPolicy'], (sbCtx) => {
-    const policy = sbCtx.get('sandboxPolicy') as SandboxPolicyLike | undefined
-    if (policy === undefined) return
-    sandboxPolicyRef = policy
-    const disposeHook = installWorktreeSandboxGrantHook({
-      on: (event, listener) => sbCtx.on(event, listener),
-      sandboxPolicy: policy,
-      onWarning: warn,
-    }, store)
-    sbCtx.effect(() => () => {
-      disposeHook()
-      if (sandboxPolicyRef === policy) sandboxPolicyRef = undefined
-    }, 'workspace-hub: worktree sandbox .git grant')
-  })
-
-  const isWindowsSandboxRestricted = (): boolean => {
-    if (process.platform !== 'win32' || sandboxPolicyRef?.resolve === undefined) return false
-    try {
-      const sessions = hostCtx.get('sessions') as DshSessionStoreLike | undefined
-      const anySessionId = Object.keys(store.getSnapshot().sessions)[0]
-      const session = anySessionId !== undefined ? sessions?.get(anySessionId) : undefined
-      if (session === undefined) return false
-      return isRestrictedSandboxPolicy(sandboxPolicyRef.resolve({ session }))
-    } catch {
-      return false
-    }
+  let lastCapabilitiesKey = JSON.stringify(services.getCapabilities())
+  const publishCapabilitiesIfChanged = (): void => {
+    if (pluginDisposed) return
+    const capabilities = services.getCapabilities()
+    const key = JSON.stringify(capabilities)
+    if (key === lastCapabilitiesKey) return
+    lastCapabilitiesKey = key
+    eventBus.publish({
+      kind: 'capabilities.changed',
+      capabilities,
+    })
   }
 
-  const controller = new HubController({
-    store,
-    dsh,
-    worktree,
-    isWindowsSandboxRestricted,
-    onWarning: warn,
-  })
-
-  // Session bridge: real-time session-tools events + host session/inbox envelope fallbacks.
-  const sessionBridge = new SessionBridge(store, {
-    on: (event, listener) => hostCtx.on(event, listener),
-    resolveWorkspaceIdForSession: sid => dsh.resolveWorkspaceIdForSession(sid),
-    getSessionCwd: sid => dsh.getSessionCwd(sid),
-    onWarning: warn,
-  })
   hostCtx.effect(() => sessionBridge.install(), 'workspace-hub: session-bridge')
+  hostCtx.effect(
+    () => installWorktreeSandboxAccess(hostCtx, warn),
+    'workspace-hub: worktree-sandbox-access',
+  )
+  hostCtx.effect(
+    () => registerPromptHooks(hostCtx, { registry, taskStore }),
+    'workspace-hub: prompt-hooks',
+  )
+  hostCtx.effect(
+    () => registerAgentTools(hostCtx, services),
+    'workspace-hub: agent-tools',
+  )
+  hostCtx.effect(
+    () => registerSlashCommands(hostCtx, services, (available) => {
+      if (commandsAvailable === available) return
+      commandsAvailable = available
+      publishCapabilitiesIfChanged()
+    }),
+    'workspace-hub: slash-commands',
+  )
+  hostCtx.effect(
+    () => registerHubRoutes(hostCtx, services),
+    'workspace-hub: routes',
+  )
 
-  // Runtime session mainline + naming rule injection via ctx.systemPrompt.context (never modifies AGENTS.md).
-  hostCtx.inject(['systemPrompt'], (spCtx) => {
-    const systemPrompt = spCtx.get('systemPrompt') as SystemPromptServiceLike | undefined
-    if (systemPrompt === undefined) return
-    spCtx.effect(
-      () => registerWorkspaceHubPromptHooks(systemPrompt, () => store.getSnapshot()),
-      'workspace-hub: session-mainline & naming-rule prompt contexts',
-    )
-  })
-
-  // 4 global Agent read/write tools.
-  hostCtx.inject(['tools'], (toolCtx) => {
-    const tools = toolCtx.get('tools') as ToolsRegistryLike | undefined
-    if (tools === undefined) return
-    toolCtx.effect(
-      () => registerWorkspaceHubTools(tools, store, controller),
-      'workspace-hub: agent tools',
-    )
-  })
-
-  // Owner-authenticated shared /api Fetch routes (Web HTTP + Electron IPC compatible).
-  hostCtx.inject(['connection'], (connCtx) => {
-    const connection = connCtx.get('connection') as { fetch?: ConnectionFetchRegistryLike } | undefined
-    if (connection?.fetch === undefined) return
-    connCtx.effect(
-      () => registerWorkspaceHubRoutes(connection.fetch!, controller),
-      'workspace-hub: connection fetch routes',
-    )
+  // Watch optional gitWorktreeService availability transitions and broadcast capabilities.changed.
+  hostCtx.inject(['gitWorktreeService'], (wtCtx) => {
+    publishCapabilitiesIfChanged()
+    wtCtx.effect(() => () => {
+      publishCapabilitiesIfChanged()
+      queueMicrotask(() => {
+        publishCapabilitiesIfChanged()
+      })
+    }, 'workspace-hub: gitWorktreeService capabilities watcher')
   })
 }

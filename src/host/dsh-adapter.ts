@@ -1,136 +1,55 @@
+import { randomUUID } from 'node:crypto'
 import { mkdir, realpath, stat } from 'node:fs/promises'
 import type {
   ArchiveSessionsResult,
   HostDirectoryItem,
   ProductPanel,
-  RequirementWorkspaceHealth,
+  Requirement,
+  RequirementHealthReport,
   SessionRuntimeInfo,
   UnarchiveSessionsResult,
-} from '../types.ts'
-import { normalizePath, pathCompareKey } from '../utils/path.ts'
+} from '../shared/types.ts'
+import { normalizePath, pathCompareKey } from '../shared/naming.ts'
+import type {
+  DshAdapterLike,
+  DshAgentRegistryLike,
+  DshDirectoryResource,
+  DshHostContextLike,
+  DshSessionControllerLike,
+  DshSessionHeaderLike,
+  DshSessionProjectionValues,
+  DshSessionProjectionsLike,
+  DshSessionQueryLike,
+  DshSessionStoreLike,
+  DshSessionTitleLike,
+  DshWorkingDirectoryLike,
+  DshWorkspaceChangesLike,
+  DshWorkspaceChangesSummaryLike,
+  DshWorkspaceLike,
+  DshWorkspaceRegistryLike,
+  EnsureWorkspaceResult,
+} from './contracts.ts'
+import { HubDomainError } from './errors.ts'
 
-export interface DshDirectoryResource {
-  readonly kind: 'dir'
-  readonly path: string
-}
-
-export interface DshEnvironmentLike {
-  readonly id: string
-  readonly resources: readonly DshDirectoryResource[]
-}
-
-export interface DshEnvironmentStoreLike {
-  get(id: string): DshEnvironmentLike | undefined
-  require?(id: string): DshEnvironmentLike
-  mainDirectory(id: string): string
-  setResources(id: string, resources: readonly DshDirectoryResource[]): Promise<DshEnvironmentLike>
-  unavailable(resources: readonly DshDirectoryResource[]): Promise<DshDirectoryResource[]>
-}
-
-export interface DshWorkspaceLike {
-  readonly id: string
-  readonly defaultEnvironmentId: string
-  readonly title: string
-  readonly sessionIds: readonly string[]
-  getSessionHeaders?(): readonly DshSessionHeaderLike[]
-  setTitle(title: string): Promise<void>
-  attachSession(sessionId: string): Promise<void>
-  detachSession?(sessionId: string): Promise<void>
-}
-
-export interface DshWorkspaceRegistryLike {
-  readonly environments: DshEnvironmentStoreLike
-  readonly archivedSessionIds: readonly string[]
-  readonly pinnedSessionIds?: readonly string[]
-  list(): readonly DshWorkspaceLike[]
-  get(id: string): DshWorkspaceLike | undefined
-  create(path: string, title?: string): Promise<DshWorkspaceLike>
-  findByMainDirectory?(path: string): Promise<readonly DshWorkspaceLike[]>
-  resolveBySession(sessionId: string): DshWorkspaceLike | undefined
-  archiveSession(sessionId: string, options?: { readonly stopActivity?: boolean }): Promise<void>
-  unarchiveSession(sessionId: string): Promise<void>
-  pinSession?(sessionId: string): Promise<void>
-}
-
-export interface DshSessionControllerLike {
-  create(request: { readonly workspaceId?: string; readonly cwd?: string }): Promise<{ readonly sessionId: string }>
-}
-
-export interface DshSessionHeaderLike {
-  readonly id: string
-  readonly cwd?: string
-  readonly createdAt?: number | string
-  readonly parentSession?: string
-}
-
-export interface DshSessionLike {
-  readonly id: string
-  readonly header?: DshSessionHeaderLike
-}
-
-export interface DshSessionStoreLike {
-  get(id: string): DshSessionLike | undefined
-}
-
-export interface DshAgentHandleLike {
-  readonly id: string
-  readonly session?: DshSessionLike
-  readonly running?: boolean
-}
-
-export interface DshAgentRegistryLike {
-  get(id: string): DshAgentHandleLike | undefined
-  create?(options?: { readonly meta?: { readonly cwd?: string } }): Promise<DshAgentHandleLike>
-}
-
-export interface DshSessionTitleLike {
-  rename(session: DshSessionLike, title: string): unknown
-  get?(session: DshSessionLike): {
-    readonly title?: string
-    readonly source?: { readonly kind?: string }
-  } | undefined
-}
-
-export interface DshSessionProjectionValues {
-  readonly title?: unknown
-  readonly subagent?: unknown
-  readonly sessionListMetadata?: { readonly lastPromptAt?: unknown; readonly blank?: unknown } | null
-}
-
-export interface DshSessionProjectionsLike {
-  getProjections?(session: unknown, keys: readonly string[]): { readonly values?: DshSessionProjectionValues } | undefined
-  getProjectionsFromCache?(
-    header: unknown,
-    keys: readonly string[],
-    options?: { readonly acceptLowerFormatVersion?: boolean },
-  ): { readonly values?: DshSessionProjectionValues } | undefined
-}
-
-export type DshSessionQueryRowLike = DshSessionHeaderLike | { readonly header: DshSessionHeaderLike }
-
-export interface DshSessionQueryLike {
-  listSessions?(): Promise<readonly DshSessionQueryRowLike[]> | readonly DshSessionQueryRowLike[]
-  getListMetadata?(session: unknown): { readonly lastPromptAt?: unknown; readonly blank?: unknown } | undefined
-  readTitleSnapshot?(sessionId: string): Promise<{
-    readonly title?: { readonly source?: { readonly kind?: string } }
-  }>
-}
-
-export interface DshWorkingDirectoryLike {
-  get(session: unknown): string | undefined
-}
-
-export interface DshHostServices {
-  workspaceRegistry: DshWorkspaceRegistryLike
-  getSessionController?: () => DshSessionControllerLike | undefined
-  getAgents?: () => DshAgentRegistryLike | undefined
-  getSessions?: () => DshSessionStoreLike | undefined
-  getSessionTitle?: () => DshSessionTitleLike | undefined
-  getSessionProjections?: () => DshSessionProjectionsLike | undefined
-  getSessionQuery?: () => DshSessionQueryLike | undefined
-  getWorkingDirectory?: () => DshWorkingDirectoryLike | undefined
-  onWarning?: (message: string) => void
-}
+export type {
+  DshAdapterLike,
+  DshAgentRegistryLike,
+  DshDirectoryResource,
+  DshHostContextLike,
+  DshSessionControllerLike,
+  DshSessionHeaderLike,
+  DshSessionProjectionValues,
+  DshSessionProjectionsLike,
+  DshSessionQueryLike,
+  DshSessionStoreLike,
+  DshSessionTitleLike,
+  DshWorkingDirectoryLike,
+  DshWorkspaceChangesLike,
+  DshWorkspaceChangesSummaryLike,
+  DshWorkspaceLike,
+  DshWorkspaceRegistryLike,
+  EnsureWorkspaceResult,
+} from './contracts.ts'
 
 async function isExistingDirectory(path: string): Promise<boolean> {
   try {
@@ -169,20 +88,57 @@ function toTimestamp(value: unknown): number | undefined {
   return undefined
 }
 
-export interface EnsureWorkspaceResult {
-  workspaceId: string
-  reusedExistingWorkspace: boolean
-  warnings: string[]
+function isActiveSessionError(error: unknown): error is Error & { activity?: readonly unknown[] } {
+  return error instanceof Error && error.name === 'WorkspaceActiveSessionError'
 }
 
 /**
- * Single host adapter encapsulating all DSH 0.4 Workspace, Environment, Session, and Projection calls.
+ * Single host adapter encapsulating all DSH 0.4 Workspace, Environment, Session,
+ * Projection, Prompt Dispatch, and WorkspaceChanges calls.
  */
-export class DshAdapter {
-  constructor(private readonly services: DshHostServices) {}
+export class DshAdapter implements DshAdapterLike {
+  private readonly latestWorkspaceChanges = new Map<string, { seq: number; turn: number }>()
+
+  constructor(private readonly ctx: DshHostContextLike) {}
 
   get workspaceRegistry(): DshWorkspaceRegistryLike {
-    return this.services.workspaceRegistry
+    return this.ctx.workspaceRegistry
+  }
+
+  private getSessionController(): DshSessionControllerLike | undefined {
+    return this.ctx.get('sessionController') as DshSessionControllerLike | undefined
+  }
+
+  private getAgents(): DshAgentRegistryLike | undefined {
+    return this.ctx.get('agents') as DshAgentRegistryLike | undefined
+  }
+
+  private getSessions(): DshSessionStoreLike | undefined {
+    return this.ctx.get('sessions') as DshSessionStoreLike | undefined
+  }
+
+  private getSessionTitle(): DshSessionTitleLike | undefined {
+    return this.ctx.get('sessionTitle') as DshSessionTitleLike | undefined
+  }
+
+  private getSessionProjections(): DshSessionProjectionsLike | undefined {
+    return this.ctx.get('sessionProjections') as DshSessionProjectionsLike | undefined
+  }
+
+  private getSessionQuery(): DshSessionQueryLike | undefined {
+    return this.ctx.get('sessionQuery') as DshSessionQueryLike | undefined
+  }
+
+  private getWorkingDirectory(): DshWorkingDirectoryLike | undefined {
+    return this.ctx.get('workingDirectory') as DshWorkingDirectoryLike | undefined
+  }
+
+  private getWorkspaceChanges(): DshWorkspaceChangesLike | undefined {
+    return this.ctx.get('workspaceChanges') as DshWorkspaceChangesLike | undefined
+  }
+
+  private warn(message: string): void {
+    this.ctx.logger?.warn?.(`[workspace-hub] ${message}`)
   }
 
   /**
@@ -330,13 +286,7 @@ export class DshAdapter {
 
   /**
    * Resolve the DSH workspace for a requirement's project-focus session.
-   *
-   * A DSH environment belongs to a workspace, and every session attached to or
-   * created inside that workspace follows the workspace's default environment.
-   * Creating a focus session in the requirement workspace would therefore hand
-   * it every attached project; instead anchor it in the project's own
-   * workspace (reusing an existing one unchanged, never adding other
-   * requirement directories to a shared project workspace).
+   * Reuses an existing workspace for `path` unchanged without overwriting its title.
    */
   async ensureProjectFocusWorkspace(input: {
     panelName: string
@@ -366,11 +316,27 @@ export class DshAdapter {
   }
 
   /**
+   * Safely unregister a DSH workspace entry when `workspaceRegistry.delete` is exposed.
+   * Never touches disk directories or session logs.
+   */
+  async deleteWorkspace(workspaceId: string): Promise<boolean> {
+    if (typeof this.workspaceRegistry.delete !== 'function') {
+      return false
+    }
+    try {
+      return Boolean(await this.workspaceRegistry.delete(workspaceId))
+    } catch (error: unknown) {
+      this.warn(`Failed to unregister workspace "${workspaceId}": ${String(error)}`)
+      return false
+    }
+  }
+
+  /**
    * Whether the session's latest title was explicitly pinned by a user rename.
    * DSH never auto-updates such titles, so reusing them would keep a stale fixed name.
    */
   async isSessionTitlePinned(sessionId: string): Promise<boolean> {
-    const query = this.services.getSessionQuery?.()
+    const query = this.getSessionQuery()
     if (typeof query?.readTitleSnapshot === 'function') {
       try {
         const observation = await query.readTitleSnapshot(sessionId)
@@ -379,31 +345,32 @@ export class DshAdapter {
         // Fall back to the live title service below.
       }
     }
-    const live = this.services.getSessions?.()?.get(sessionId)
-      ?? this.services.getAgents?.()?.get(sessionId)?.session
-    return live !== undefined && this.services.getSessionTitle?.()?.get?.(live)?.source?.kind === 'user'
+    const live = this.getSessions()?.get(sessionId) ?? this.getAgents()?.get(sessionId)?.session
+    return live !== undefined && this.getSessionTitle()?.get?.(live)?.source?.kind === 'user'
   }
 
   /**
    * Create a new session inside a target workspace using `sessionController.create({ workspaceId })`
-   * (never passing both `workspaceId` and `cwd`), with optional best-effort title assignment.
+   * (never passing both `workspaceId` and `cwd`), with optional explicit title assignment.
    */
   async createSessionInWorkspace(workspaceId: string, title?: string): Promise<{ sessionId: string; cwd?: string }> {
     const ws = this.workspaceRegistry.get(workspaceId)
     if (ws === undefined) {
-      throw new Error(`Target workspace "${workspaceId}" does not exist in DSH host`)
+      throw new HubDomainError('not-found', 404, `Target workspace "${workspaceId}" does not exist in DSH host`, {
+        workspaceId,
+      })
     }
     const mainDir = this.workspaceRegistry.environments.mainDirectory(ws.defaultEnvironmentId)
-    const controller = this.services.getSessionController?.()
+    const controller = this.getSessionController()
 
     let sessionId: string
     if (controller !== undefined) {
       const created = await controller.create({ workspaceId })
       sessionId = created.sessionId
     } else {
-      const agents = this.services.getAgents?.()
+      const agents = this.getAgents()
       if (agents?.create === undefined) {
-        throw new Error('Neither sessionController nor agents.create is available on host')
+        throw new HubDomainError('internal-error', 500, 'Neither sessionController nor agents.create is available on host')
       }
       const handle = await agents.create({ meta: { cwd: mainDir } })
       sessionId = handle.id
@@ -416,14 +383,8 @@ export class DshAdapter {
   }
 
   /**
-   * Create a session whose starting directory is `startDir` and then account it
+   * Create a session whose starting directory is `startDir` and then attach it
    * to `workspaceId` so it follows that workspace's environment.
-   *
-   * DSH forbids passing both `workspaceId` and `cwd`, and a session created by
-   * `workspaceId` always starts at the workspace main directory. Attaching a
-   * session created with an explicit `cwd` keeps the requirement artifact
-   * directory as its main folder while the workspace environment contributes
-   * only that workspace's directories as DSH "other directories".
    */
   async createSessionAttachedToWorkspace(
     workspaceId: string,
@@ -432,18 +393,20 @@ export class DshAdapter {
   ): Promise<{ sessionId: string; cwd: string }> {
     const ws = this.workspaceRegistry.get(workspaceId)
     if (ws === undefined) {
-      throw new Error(`Target workspace "${workspaceId}" does not exist in DSH host`)
+      throw new HubDomainError('not-found', 404, `Target workspace "${workspaceId}" does not exist in DSH host`, {
+        workspaceId,
+      })
     }
-    const controller = this.services.getSessionController?.()
+    const controller = this.getSessionController()
 
     let sessionId: string
     if (controller !== undefined) {
       const created = await controller.create({ cwd: startDir })
       sessionId = created.sessionId
     } else {
-      const agents = this.services.getAgents?.()
+      const agents = this.getAgents()
       if (agents?.create === undefined) {
-        throw new Error('Neither sessionController nor agents.create is available on host')
+        throw new HubDomainError('internal-error', 500, 'Neither sessionController nor agents.create is available on host')
       }
       const handle = await agents.create({ meta: { cwd: startDir } })
       sessionId = handle.id
@@ -452,7 +415,12 @@ export class DshAdapter {
     try {
       await ws.attachSession(sessionId)
     } catch (error: unknown) {
-      throw new Error(`Session "${sessionId}" was created but could not attach to workspace "${workspaceId}": ${String(error)}`)
+      throw new HubDomainError(
+        'internal-error',
+        500,
+        `Session "${sessionId}" was created but could not attach to workspace "${workspaceId}": ${String(error)}`,
+        { sessionId, workspaceId },
+      )
     }
 
     this.applySessionTitle(sessionId, title)
@@ -462,16 +430,46 @@ export class DshAdapter {
   /** Best-effort explicit title assignment; caller opt-in only so DSH auto-titles stay effective. */
   private applySessionTitle(sessionId: string, title?: string): void {
     if (title === undefined || title.trim() === '') return
-    const liveSession = this.services.getSessions?.()?.get(sessionId)
-      ?? this.services.getAgents?.()?.get(sessionId)?.session
-    const titleService = this.services.getSessionTitle?.()
+    const liveSession = this.getSessions()?.get(sessionId) ?? this.getAgents()?.get(sessionId)?.session
+    const titleService = this.getSessionTitle()
     if (liveSession !== undefined && titleService !== undefined) {
       try {
         titleService.rename(liveSession, title.trim())
       } catch (error: unknown) {
-        this.services.onWarning?.(`Best-effort session rename failed for ${sessionId}: ${String(error)}`)
+        this.warn(`Best-effort session rename failed for ${sessionId}: ${String(error)}`)
       }
     }
+  }
+
+  isPromptDispatchAvailable(): boolean {
+    return typeof this.getSessionController()?.prompt === 'function'
+  }
+
+  async promptSession(input: {
+    sessionId: string
+    text: string
+    mode?: 'queue' | 'steer'
+    signal?: AbortSignal
+  }): Promise<{ accepted: true; admitted?: boolean }> {
+    const controller = this.getSessionController()
+    if (controller === undefined || typeof controller.prompt !== 'function') {
+      throw new HubDomainError(
+        'prompt-dispatch-unavailable',
+        503,
+        'Host sessionController.prompt is unavailable for task prompt dispatch',
+        { sessionId: input.sessionId },
+      )
+    }
+
+    return controller.prompt(
+      {
+        requestId: randomUUID(),
+        sessionId: input.sessionId,
+        mode: input.mode ?? 'queue',
+        content: [{ type: 'text', text: input.text }],
+      },
+      input.signal ?? new AbortController().signal,
+    )
   }
 
   /**
@@ -549,39 +547,52 @@ export class DshAdapter {
   }
 
   /**
-   * Inspect workspace existence and directory availability via `environments.unavailable`.
+   * On-demand single-requirement health check (directory accessibility, workspace presence,
+   * and `environments.unavailable`). Never executed globally inside `state.get`.
    */
-  async inspectWorkspaceHealth(
-    workspaceId: string,
-    expectedPaths: readonly string[],
-  ): Promise<RequirementWorkspaceHealth> {
-    const ws = this.workspaceRegistry.get(workspaceId)
+  async inspectRequirementHealth(req: Requirement): Promise<RequirementHealthReport> {
+    const checkedAt = Date.now()
+    const dirExists = await isExistingDirectory(req.dirPath)
+    const ws = this.workspaceRegistry.get(req.workspaceId)
     if (ws === undefined) {
-      return { workspaceExists: false, unavailablePaths: [] }
+      return {
+        requirementId: req.id,
+        workspaceExists: false,
+        dirExists,
+        unavailablePaths: [],
+        checkedAt,
+      }
     }
 
+    const expectedPaths = [req.dirPath, ...req.projects.map(p => p.mountedPath)]
     const env = this.workspaceRegistry.environments.get(ws.defaultEnvironmentId)
     const resources: DshDirectoryResource[] = env !== undefined
       ? [...env.resources]
       : expectedPaths.map(path => ({ kind: 'dir' as const, path }))
 
-    // Also include expected paths not yet stored so missing sub-projects surface in UI.
     const resourceKeys = new Set(resources.map(r => pathCompareKey(r.path)))
     for (const expected of expectedPaths) {
-      if (!resourceKeys.has(pathCompareKey(expected))) {
+      const key = pathCompareKey(expected)
+      if (!resourceKeys.has(key)) {
         resources.push({ kind: 'dir', path: expected })
-        resourceKeys.add(pathCompareKey(expected))
+        resourceKeys.add(key)
       }
     }
 
+    let unavailablePaths: string[] = []
     try {
       const missing = await this.workspaceRegistry.environments.unavailable(resources)
-      return {
-        workspaceExists: true,
-        unavailablePaths: missing.map(item => normalizePath(item.path)),
-      }
+      unavailablePaths = missing.map(item => normalizePath(item.path))
     } catch {
-      return { workspaceExists: true, unavailablePaths: [] }
+      unavailablePaths = []
+    }
+
+    return {
+      requirementId: req.id,
+      workspaceExists: true,
+      dirExists,
+      unavailablePaths,
+      checkedAt,
     }
   }
 
@@ -608,10 +619,9 @@ export class DshAdapter {
   }
 
   getSessionCwd(sessionId: string): string | undefined {
-    const live = this.services.getSessions?.()?.get(sessionId)
-      ?? this.services.getAgents?.()?.get(sessionId)?.session
+    const live = this.getSessions()?.get(sessionId) ?? this.getAgents()?.get(sessionId)?.session
     if (live !== undefined) {
-      const dynamicCwd = this.services.getWorkingDirectory?.()?.get(live)
+      const dynamicCwd = this.getWorkingDirectory()?.get(live)
       if (dynamicCwd !== undefined && dynamicCwd.trim() !== '') return normalizePath(dynamicCwd)
       if (live.header?.cwd !== undefined) return normalizePath(live.header.cwd)
     }
@@ -635,11 +645,11 @@ export class DshAdapter {
   }> {
     const archivedSet = new Set(this.workspaceRegistry.archivedSessionIds)
     const pinnedSet = new Set(this.workspaceRegistry.pinnedSessionIds ?? [])
-    const projections = this.services.getSessionProjections?.()
-    const sessionStore = this.services.getSessions?.()
-    const agents = this.services.getAgents?.()
-    const sessionQuery = this.services.getSessionQuery?.()
-    const titleService = this.services.getSessionTitle?.()
+    const projections = this.getSessionProjections()
+    const sessionStore = this.getSessions()
+    const agents = this.getAgents()
+    const sessionQuery = this.getSessionQuery()
+    const titleService = this.getSessionTitle()
 
     const headersById = new Map<string, DshSessionHeaderLike>()
     if (sessionQuery?.listSessions !== undefined) {
@@ -682,7 +692,9 @@ export class DshAdapter {
     for (const sessionId of allCandidateIds) {
       const liveSession = sessionStore?.get(sessionId) ?? agents?.get(sessionId)?.session
       const header = liveSession?.header ?? headersById.get(sessionId)
-      const existsInHost = liveSession !== undefined || header !== undefined || this.workspaceRegistry.resolveBySession(sessionId) !== undefined
+      const existsInHost = liveSession !== undefined
+        || header !== undefined
+        || this.workspaceRegistry.resolveBySession(sessionId) !== undefined
 
       let projValues: DshSessionProjectionValues | undefined
       if (liveSession !== undefined && projections?.getProjections !== undefined) {
@@ -693,13 +705,14 @@ export class DshAdapter {
         }
       } else if (header !== undefined && projections?.getProjectionsFromCache !== undefined) {
         try {
-          projValues = projections.getProjectionsFromCache(header, PROJECTION_KEYS, { acceptLowerFormatVersion: true })?.values
+          projValues = projections.getProjectionsFromCache(header, PROJECTION_KEYS, {
+            acceptLowerFormatVersion: true,
+          })?.values
         } catch {
           projValues = undefined
         }
       }
 
-      // Skip delegated subagent sessions from unbound picker list.
       const isSubagent = projValues?.subagent != null || header?.parentSession !== undefined
 
       const titleFromService = liveSession !== undefined ? titleService?.get?.(liveSession)?.title : undefined
@@ -707,7 +720,7 @@ export class DshAdapter {
         ?? extractTitleFromProjection(projValues)
         ?? sessionId
       const cwd = liveSession !== undefined
-        ? (this.services.getWorkingDirectory?.()?.get(liveSession) ?? liveSession.header?.cwd)
+        ? (this.getWorkingDirectory()?.get(liveSession) ?? liveSession.header?.cwd)
         : header?.cwd
       const workspaceId = this.workspaceRegistry.resolveBySession(sessionId)?.id
       const updatedAt = toTimestamp(projValues?.sessionListMetadata?.lastPromptAt)
@@ -745,8 +758,37 @@ export class DshAdapter {
     unboundSessions.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
     return { sessionRuntime, unboundSessions }
   }
-}
 
-function isActiveSessionError(error: unknown): error is Error & { activity?: readonly unknown[] } {
-  return error instanceof Error && error.name === 'WorkspaceActiveSessionError'
+  isWorkspaceChangesAvailable(): boolean {
+    return typeof this.getWorkspaceChanges()?.summary === 'function'
+  }
+
+  trackWorkspaceChangesEvent(sessionId: string, seq: number, turn: number): void {
+    if (sessionId.trim() === '' || !Number.isFinite(seq) || !Number.isFinite(turn)) return
+    const prev = this.latestWorkspaceChanges.get(sessionId)
+    if (prev !== undefined && prev.seq > seq) return
+    this.latestWorkspaceChanges.set(sessionId, { seq, turn })
+  }
+
+  getLatestWorkspaceChanges(sessionId: string): {
+    turn: number
+    seq: number
+    summary: DshWorkspaceChangesSummaryLike
+  } | undefined {
+    const tracked = this.latestWorkspaceChanges.get(sessionId)
+    if (tracked === undefined) return undefined
+    const svc = this.getWorkspaceChanges()
+    if (svc === undefined || typeof svc.summary !== 'function') return undefined
+    try {
+      const summary = svc.summary(sessionId, tracked.seq)
+      if (summary === undefined) return undefined
+      return {
+        turn: Number.isFinite(summary.turn) ? summary.turn : tracked.turn,
+        seq: tracked.seq,
+        summary,
+      }
+    } catch {
+      return undefined
+    }
+  }
 }
