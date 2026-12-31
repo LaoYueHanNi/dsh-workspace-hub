@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "项目面板",
+    "description": "管理多仓库产品面板、按需求懒建 DSH 0.4 多目录工作区、会话派生关系、拓扑图与原生 SVG Mermaid 流程图/甘特图。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}

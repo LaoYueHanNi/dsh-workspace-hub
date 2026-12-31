@@ -1,0 +1,4 @@
+- insert:
+    - id: workspace-hub
+      name: '@laoyuehanni/dsh-workspace-hub'
+      config: {}

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Workspace hub",
+    "description": "Manage multi-project product panels, lazy multi-directory requirement workspaces, session lineage, topology graphs, and native SVG Mermaid diagrams.",
+    "detail": "docs/DETAIL.md"
+  }
+}

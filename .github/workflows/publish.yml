@@ -1,0 +1,96 @@
+name: publish
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "[0-9]*"
+
+permissions:
+  contents: write
+  id-token: write
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: 校验 tag 与 package.json 版本一致
+        run: |
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          if [ "$PKG_VERSION" != "$TAG_VERSION" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} 与 package.json 版本 ${PKG_VERSION} 不一致"
+            exit 1
+          fi
+          echo "PKG_VERSION=$PKG_VERSION" >> "$GITHUB_ENV"
+
+      - name: 校验 tag 指向 main 分支
+        run: |
+          git fetch --no-tags origin main
+          if ! git branch -r --contains "$GITHUB_SHA" | grep -qE '^ *origin/main$'; then
+            echo "::error::tag ${GITHUB_REF_NAME} 指向的提交不在 origin/main 上，拒绝发布"
+            exit 1
+          fi
+
+      - name: 安装依赖
+        run: pnpm install --frozen-lockfile
+
+      - name: 升级 npm CLI
+        run: |
+          npm install -g npm@latest
+          npm --version
+
+      - name: 发布到 npm
+        env:
+          NODE_AUTH_TOKEN: ""
+        run: |
+          ARGS=(--provenance --access public)
+          case "$PKG_VERSION" in
+            *-alpha.*) ARGS+=(--tag alpha) ;;
+            *-*)       ARGS+=(--tag next) ;;
+          esac
+          npm publish "${ARGS[@]}"
+
+      - name: 创建或更新 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          TITLE="v${PKG_VERSION}"
+          NOTES_FILE="$(mktemp)"
+          USE_NOTES_FILE=false
+          if node scripts/release-notes.mjs "$PKG_VERSION" > "$NOTES_FILE"; then
+            USE_NOTES_FILE=true
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            if [ "$USE_NOTES_FILE" = "true" ]; then
+              gh release edit "$TAG" --title "$TITLE" --notes-file "$NOTES_FILE"
+            fi
+          else
+            ARGS=("$TAG" --title "$TITLE")
+            if [[ "$PKG_VERSION" == *-* ]]; then
+              ARGS+=(--prerelease)
+            fi
+            if [ "$USE_NOTES_FILE" = "true" ]; then
+              ARGS+=(--notes-file "$NOTES_FILE")
+            else
+              ARGS+=(--generate-notes)
+            fi
+            gh release create "${ARGS[@]}"
+          fi

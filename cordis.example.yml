@@ -1,0 +1,5 @@
+# 本地开发挂载示例（复制为 cordis.yml 并替换绝对路径，cordis.yml 已在 .gitignore 中排除）
+plugins:
+  workspace-hub:
+    name: file:///ABSOLUTE/PATH/TO/dsh-workspace-hub/lib/index.js
+    config: {}
