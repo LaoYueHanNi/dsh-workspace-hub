@@ -1,4 +1,5 @@
 import type {
+  HubWarning,
   ProductPanel,
   Requirement,
   SessionRuntimeInfo,
@@ -9,10 +10,35 @@ import type {
   HubActiveView,
   HubClientStore,
   HubClientStoreState,
+  HubRequirementTab,
 } from './store/hub-store.ts'
 
 export type HubNoticeKind = 'info' | 'warn' | 'error'
-export type HubNotifyFn = (kind: HubNoticeKind, message: string) => void
+
+export interface HubNoticeAction {
+  label: string
+  onClick: () => void
+}
+
+export interface HubNoticeItem {
+  id: string
+  kind: HubNoticeKind
+  message: string
+  detail?: string
+  action?: HubNoticeAction
+}
+
+export interface HubNotifyOptions {
+  detail?: string
+  action?: HubNoticeAction
+  durationMs?: number
+}
+
+export type HubNotifyFn = (
+  kind: HubNoticeKind,
+  message: string,
+  options?: HubNotifyOptions,
+) => void
 
 export interface AttentionBarProps {
   store: HubClientStore
@@ -41,6 +67,8 @@ export interface RequirementCockpitProps {
   state: HubClientStoreState
   panel: ProductPanel
   requirement: Requirement
+  activeTab: HubRequirementTab
+  onSelectTab: (tab: HubRequirementTab) => void
   t: TranslateFn
   onBackToKanban: () => void
   onOpenSession: (sessionId: string) => void
@@ -58,7 +86,6 @@ export interface TopologyViewProps {
   store: HubClientStore
   state: HubClientStoreState
   panel: ProductPanel
-  requirement: Requirement | null
   t: TranslateFn
   onSelectRequirement: (requirementId: string) => void
   onOpenSession: (sessionId: string) => void
@@ -80,9 +107,8 @@ export interface PanelSettingsModalProps {
   t: TranslateFn
   pickDirectory: () => Promise<string | null>
   onClose: () => void
-  onSaved: (panel: ProductPanel, warnings: string[]) => void
+  onSaved: (panel: ProductPanel, warnings: HubWarning[]) => void
   onDeleted?: (panelId: string) => void
-  onNotify: HubNotifyFn
 }
 
 export interface CreateRequirementModalProps {
@@ -91,8 +117,7 @@ export interface CreateRequirementModalProps {
   t: TranslateFn
   pickDirectory: () => Promise<string | null>
   onClose: () => void
-  onCreated: (requirement: Requirement, warnings: string[]) => void
-  onNotify: HubNotifyFn
+  onCreated: (requirement: Requirement, warnings: HubWarning[]) => void
 }
 
 export interface TaskEditModalProps {
@@ -101,8 +126,7 @@ export interface TaskEditModalProps {
   editingTask?: WorkTaskView
   t: TranslateFn
   onClose: () => void
-  onSaved: (warnings: string[]) => void
-  onNotify: HubNotifyFn
+  onSaved: (warnings: HubWarning[]) => void
 }
 
 export interface FanOutModalProps {
@@ -111,8 +135,11 @@ export interface FanOutModalProps {
   promptDispatchAvailable: boolean
   t: TranslateFn
   onClose: () => void
-  onDispatched: (count: number, warnings: string[]) => void
-  onNotify: HubNotifyFn
+  onDispatched: (result: {
+    dispatchedCount: number
+    failedCount: number
+    warnings: HubWarning[]
+  }) => void
 }
 
 export interface BindSessionModalProps {
@@ -122,7 +149,6 @@ export interface BindSessionModalProps {
   t: TranslateFn
   onClose: () => void
   onBound: () => void
-  onNotify: HubNotifyFn
 }
 
 export interface WorktreeModalProps {
@@ -131,6 +157,5 @@ export interface WorktreeModalProps {
   windowsSandboxRestricted: boolean
   t: TranslateFn
   onClose: () => void
-  onCompleted: (warnings: string[]) => void
-  onNotify: HubNotifyFn
+  onCompleted: (warnings: HubWarning[]) => void
 }

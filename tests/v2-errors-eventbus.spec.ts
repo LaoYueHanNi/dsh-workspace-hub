@@ -15,13 +15,17 @@ import { resolvePathWithinRoot } from '../src/host/path-utils.ts'
 import type { HubDomainEvent, HubErrorCode } from '../src/shared/types.ts'
 
 describe('v2 structured domain errors & host path guard', () => {
-  it('maps all 9 HubErrorCode values to their canonical HTTP status codes', () => {
+  it('maps all 13 HubErrorCode values to their canonical HTTP status codes', () => {
     const expected: Record<HubErrorCode, number> = {
       'bad-request': 400,
       'not-found': 404,
       'session-ownership-conflict': 409,
       'task-revision-conflict': 409,
       'task-cycle-detected': 409,
+      'task-not-ready': 409,
+      'task-already-claimed': 409,
+      'requirement-invalid-transition': 409,
+      'requirement-dir-unavailable': 409,
       'worktree-branch-conflict': 409,
       'worktree-service-unavailable': 503,
       'prompt-dispatch-unavailable': 503,

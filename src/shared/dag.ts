@@ -25,14 +25,26 @@ export interface BatchWriteScopeCollision {
   scopeB: string
 }
 
+export interface ValidateTaskDagOptions {
+  /**
+   * Previous task list before the current mutation.
+   * When provided, pre-existing edges pointing to a `canceled` blocker are allowed,
+   * while newly added edges pointing to a `canceled` blocker are still rejected.
+   */
+  previous?: readonly WorkTask[]
+}
+
 /**
  * Validate a requirement's task list as a strict Directed Acyclic Graph (DAG):
  * - Rejects duplicate task IDs.
  * - Rejects self-loops (`task.id` in `task.blockedBy`).
- * - Rejects missing blockers and blockers whose status is `canceled`.
+ * - Rejects missing blockers and newly added blockers whose status is `canceled`.
  * - Runs three-color DFS cycle detection and reports the exact cycle path when found.
  */
-export function validateTaskDag(tasks: readonly WorkTask[]): TaskDagValidationResult {
+export function validateTaskDag(
+  tasks: readonly WorkTask[],
+  options?: ValidateTaskDagOptions,
+): TaskDagValidationResult {
   const taskMap = new Map<string, WorkTask>()
   for (const task of tasks) {
     if (taskMap.has(task.id)) {
@@ -46,7 +58,12 @@ export function validateTaskDag(tasks: readonly WorkTask[]): TaskDagValidationRe
     taskMap.set(task.id, task)
   }
 
+  const prevBlockersByTask = options?.previous !== undefined
+    ? new Map(options.previous.map(t => [t.id, new Set(t.blockedBy)]))
+    : undefined
+
   for (const task of tasks) {
+    const prevBlockers = prevBlockersByTask?.get(task.id)
     for (const blockerId of task.blockedBy) {
       if (blockerId === task.id) {
         return {
@@ -68,7 +85,7 @@ export function validateTaskDag(tasks: readonly WorkTask[]): TaskDagValidationRe
           message: `Task "${task.id}" references missing blocker "${blockerId}"`,
         }
       }
-      if (blocker.status === 'canceled') {
+      if (blocker.status === 'canceled' && !prevBlockers?.has(blockerId)) {
         return {
           ok: false,
           reason: 'canceled-blocker',
@@ -185,17 +202,23 @@ export function computeTaskViews(tasks: readonly WorkTask[]): WorkTaskView[] {
 
   return tasks.map((task): WorkTaskView => {
     const unresolvedBlockers: string[] = []
+    const canceledBlockers: string[] = []
     const seenBlockers = new Set<string>()
     for (const blockerId of task.blockedBy) {
       if (seenBlockers.has(blockerId)) continue
       seenBlockers.add(blockerId)
       const blocker = taskById.get(blockerId)
-      if (blocker === undefined || blocker.status !== 'done') {
+      if (blocker === undefined) {
+        unresolvedBlockers.push(blockerId)
+      } else if (blocker.status === 'canceled') {
+        canceledBlockers.push(blockerId)
+      } else if (blocker.status !== 'done') {
         unresolvedBlockers.push(blockerId)
       }
     }
 
-    const ready = task.status === 'pending' && unresolvedBlockers.length === 0
+    const hasBlockedReason = task.blockedReason !== undefined && task.blockedReason.trim() !== ''
+    const ready = task.status === 'pending' && !hasBlockedReason && unresolvedBlockers.length === 0
     const writeScopeWarnings: WorkTaskWriteScopeWarning[] = []
 
     if (!isTerminalTaskStatus(task.status) && task.writeScopes.length > 0) {
@@ -228,6 +251,7 @@ export function computeTaskViews(tasks: readonly WorkTask[]): WorkTaskView[] {
       ...task,
       ready,
       unresolvedBlockers,
+      canceledBlockers,
       writeScopeWarnings,
     }
   })
@@ -238,28 +262,24 @@ export function computeTaskSummary(views: readonly WorkTaskView[]): RequirementT
   let pending = 0
   let ready = 0
   let inProgress = 0
-  let inReview = 0
   let done = 0
   let blocked = 0
   let canceled = 0
 
   for (const view of views) {
+    const isStuck = view.blockedReason !== undefined && view.blockedReason.trim() !== ''
     switch (view.status) {
       case 'pending':
         pending += 1
         if (view.ready) ready += 1
+        if (isStuck) blocked += 1
         break
       case 'in_progress':
         inProgress += 1
-        break
-      case 'in_review':
-        inReview += 1
+        if (isStuck) blocked += 1
         break
       case 'done':
         done += 1
-        break
-      case 'blocked':
-        blocked += 1
         break
       case 'canceled':
         canceled += 1
@@ -272,7 +292,6 @@ export function computeTaskSummary(views: readonly WorkTaskView[]): RequirementT
     pending,
     ready,
     inProgress,
-    inReview,
     done,
     blocked,
     canceled,

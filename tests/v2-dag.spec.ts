@@ -8,7 +8,15 @@ import {
   validateTaskDag,
   writeScopesOverlap,
 } from '../src/shared/dag.ts'
-import type { WorkTask } from '../src/shared/types.ts'
+import {
+  INITIAL_REQUIREMENT_STATUSES,
+  REQUIREMENT_TRANSITIONS,
+  allowedTargets,
+  canTransition,
+  isValidInitialRequirementStatus,
+  suggestNextStatus,
+} from '../src/shared/workflow.ts'
+import type { RequirementStatus, WorkTask } from '../src/shared/types.ts'
 
 function makeTask(overrides: Partial<WorkTask> & { id: string }): WorkTask {
   return {
@@ -99,6 +107,41 @@ describe('v2 DAG algorithms', () => {
         expect(canceled.blockerId).toBe('T-1')
       }
     })
+
+    it('allows pre-existing edges pointing to a newly canceled blocker while still rejecting newly added edges to canceled tasks (M-2)', () => {
+      const previous = [
+        makeTask({ id: 'T-1', status: 'pending' }),
+        makeTask({ id: 'T-2', blockedBy: ['T-1'] }),
+        makeTask({ id: 'T-3', blockedBy: [] }),
+      ]
+
+      // Canceling T-1 while T-2 already depends on T-1 must succeed.
+      const cancelExisting = validateTaskDag(
+        [
+          makeTask({ id: 'T-1', status: 'canceled' }),
+          makeTask({ id: 'T-2', blockedBy: ['T-1'] }),
+          makeTask({ id: 'T-3', blockedBy: [] }),
+        ],
+        { previous },
+      )
+      expect(cancelExisting).toEqual({ ok: true })
+
+      // Adding a new dependency from T-3 to canceled T-1 must still be rejected.
+      const addNewToCanceled = validateTaskDag(
+        [
+          makeTask({ id: 'T-1', status: 'canceled' }),
+          makeTask({ id: 'T-2', blockedBy: ['T-1'] }),
+          makeTask({ id: 'T-3', blockedBy: ['T-1'] }),
+        ],
+        { previous },
+      )
+      expect(addNewToCanceled.ok).toBe(false)
+      if (!addNewToCanceled.ok) {
+        expect(addNewToCanceled.reason).toBe('canceled-blocker')
+        expect(addNewToCanceled.taskId).toBe('T-3')
+        expect(addNewToCanceled.blockerId).toBe('T-1')
+      }
+    })
   })
 
   describe('normalizeWriteScope & writeScopesOverlap', () => {
@@ -153,9 +196,10 @@ describe('v2 DAG algorithms', () => {
           blockedBy: ['T-2'],
           writeScopes: ['src/api'],
         }),
-        makeTask({ id: 'T-6', status: 'in_review', projectId: 'proj-api', writeScopes: ['src/api-v2'] }),
-        makeTask({ id: 'T-7', status: 'blocked', blockedBy: ['T-2'] }),
+        makeTask({ id: 'T-6', status: 'done', projectId: 'proj-api', writeScopes: ['src/api-v2'] }),
+        makeTask({ id: 'T-7', status: 'pending', blockedBy: ['T-1'], blockedReason: 'Waiting for credentials' }),
         makeTask({ id: 'T-8', status: 'canceled', projectId: 'proj-api', writeScopes: ['src/api/auth'] }),
+        makeTask({ id: 'T-9', status: 'pending', blockedBy: ['T-8'] }),
       ]
 
       const views = computeTaskViews(tasks)
@@ -186,17 +230,25 @@ describe('v2 DAG algorithms', () => {
       // T-6 uses sibling prefix src/api-v2 -> no overlap with src/api/auth.
       expect(byId.get('T-6')!.writeScopeWarnings).toEqual([])
 
+      // T-7 has blockedReason -> not ready despite T-1 being done.
+      expect(byId.get('T-7')!.ready).toBe(false)
+      expect(byId.get('T-7')!.unresolvedBlockers).toEqual([])
+
       // Canceled task does not emit write-scope warnings.
       expect(byId.get('T-8')!.writeScopeWarnings).toEqual([])
 
+      // T-9 depends on canceled T-8 -> treated as satisfied, recorded in canceledBlockers, and ready!
+      expect(byId.get('T-9')!.ready).toBe(true)
+      expect(byId.get('T-9')!.unresolvedBlockers).toEqual([])
+      expect(byId.get('T-9')!.canceledBlockers).toEqual(['T-8'])
+
       const summary = computeTaskSummary(views)
       expect(summary).toEqual({
-        total: 8,
-        pending: 3,
-        ready: 2,
+        total: 9,
+        pending: 5,
+        ready: 3,
         inProgress: 1,
-        inReview: 1,
-        done: 1,
+        done: 2,
         blocked: 1,
         canceled: 1,
       })
@@ -279,6 +331,88 @@ describe('v2 DAG algorithms', () => {
           scopeB: 'src/auth',
         },
       ])
+    })
+  })
+
+  describe('requirement stage workflow (S-3)', () => {
+    it('validates initial statuses and full transition table', () => {
+      expect(INITIAL_REQUIREMENT_STATUSES).toEqual(['triage', 'shaping', 'in_progress'])
+      expect(isValidInitialRequirementStatus('triage')).toBe(true)
+      expect(isValidInitialRequirementStatus('shaping')).toBe(true)
+      expect(isValidInitialRequirementStatus('in_progress')).toBe(true)
+      expect(isValidInitialRequirementStatus('in_review')).toBe(false)
+      expect(isValidInitialRequirementStatus('completed')).toBe(false)
+      expect(isValidInitialRequirementStatus('canceled')).toBe(false)
+
+      const allStatuses: RequirementStatus[] = [
+        'triage',
+        'shaping',
+        'in_progress',
+        'in_review',
+        'completed',
+        'canceled',
+      ]
+
+      for (const from of allStatuses) {
+        const legal = allowedTargets(from)
+        expect(legal).toEqual(REQUIREMENT_TRANSITIONS[from])
+        for (const to of allStatuses) {
+          expect(canTransition(from, to)).toBe(from !== to && legal.includes(to))
+        }
+      }
+
+      // Specific forbidden jumps
+      expect(canTransition('triage', 'completed')).toBe(false)
+      expect(canTransition('triage', 'in_review')).toBe(false)
+      expect(canTransition('shaping', 'completed')).toBe(false)
+      expect(canTransition('completed', 'shaping')).toBe(false)
+      expect(canTransition('canceled', 'in_progress')).toBe(false)
+
+      // Allowed rollbacks / reopenings
+      expect(canTransition('in_progress', 'shaping')).toBe(true)
+      expect(canTransition('in_review', 'in_progress')).toBe(true)
+      expect(canTransition('completed', 'in_progress')).toBe(true)
+      expect(canTransition('canceled', 'triage')).toBe(true)
+    })
+
+    it('computes advisory suggestNextStatus without mutating state', () => {
+      expect(
+        suggestNextStatus(
+          { status: 'shaping' },
+          { total: 2, pending: 2, ready: 1, inProgress: 0, done: 0, blocked: 0, canceled: 0 },
+        ),
+      ).toBe('in_progress')
+
+      expect(
+        suggestNextStatus(
+          { status: 'shaping' },
+          { total: 2, pending: 2, ready: 0, inProgress: 0, done: 0, blocked: 0, canceled: 0 },
+        ),
+      ).toBeUndefined()
+
+      // All non-canceled tasks done -> suggest in_review
+      expect(
+        suggestNextStatus(
+          { status: 'in_progress' },
+          { total: 3, pending: 0, ready: 0, inProgress: 0, done: 2, blocked: 0, canceled: 1 },
+        ),
+      ).toBe('in_review')
+
+      // Only canceled tasks (activeTotal === 0) -> no suggestion
+      expect(
+        suggestNextStatus(
+          { status: 'in_progress' },
+          { total: 1, pending: 0, ready: 0, inProgress: 0, done: 0, blocked: 0, canceled: 1 },
+        ),
+      ).toBeUndefined()
+
+      // Unavailable summary -> no suggestion
+      expect(
+        suggestNextStatus(
+          { status: 'shaping' },
+          { total: 0, pending: 0, ready: 0, inProgress: 0, done: 0, blocked: 0, canceled: 0, unavailable: true },
+        ),
+      ).toBeUndefined()
     })
   })
 })

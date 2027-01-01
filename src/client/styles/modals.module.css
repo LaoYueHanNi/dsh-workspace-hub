@@ -321,3 +321,40 @@
   width: auto;
   min-width: 150px;
 }
+
+.fieldErrorInput {
+  border-color: var(--dsw-alias-state-error-primary, #dc2626) !important;
+}
+
+.fieldErrorText {
+  margin: 0;
+  font-size: 11px;
+  color: var(--dsw-alias-state-error-primary, #dc2626);
+}
+
+.collapsibleTrigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  border: none;
+  background: transparent;
+  padding: 2px 0;
+  color: var(--dsw-alias-link, #2563eb);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.collapsibleTrigger:hover {
+  text-decoration: underline;
+}
+
+.collapsibleBody {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.22));
+}

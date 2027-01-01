@@ -44,7 +44,9 @@ describe('V2 DshAdapter (workspace collision guard, archive/pin undo, deleteWork
     })
 
     expect(ensured.reusedExistingWorkspace).toBe(false)
-    expect(ensured.warnings.some(w => w.includes('does-not-exist'))).toBe(true)
+    expect(
+      ensured.warnings.some(w => w.code === 'workspace-resource-missing' && w.message.includes('does-not-exist')),
+    ).toBe(true)
 
     const ws = fake.registry.get(ensured.workspaceId)!
     expect(ws.title).toBe('[Weather] Alert Push')
@@ -64,7 +66,9 @@ describe('V2 DshAdapter (workspace collision guard, archive/pin undo, deleteWork
     expect(reused.reusedExistingWorkspace).toBe(true)
     expect(reused.workspaceId).toBe(ensured.workspaceId)
     expect(fake.registry.get(reused.workspaceId)?.title).toBe('[Weather] Alert Push')
-    expect(reused.warnings.some(w => w.includes('reused it without overwriting its title'))).toBe(true)
+    expect(
+      reused.warnings.some(w => w.code === 'workspace-reused-existing' && w.message.includes('reused it without overwriting its title')),
+    ).toBe(true)
   })
 
   it('archives idle sessions, skips active sessions unless stopActivity is set, and restores pins on undo', async () => {

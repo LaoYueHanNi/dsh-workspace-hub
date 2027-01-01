@@ -38,7 +38,6 @@ function makeSummary(overrides: Partial<RequirementTaskSummary> = {}): Requireme
     pending: 0,
     ready: 0,
     inProgress: 0,
-    inReview: 0,
     done: 0,
     blocked: 0,
     canceled: 0,
@@ -149,6 +148,7 @@ function makeTaskView(id: string, requirementId: string, status: WorkTaskView['s
     updatedAt: 1000,
     ready: status === 'pending',
     unresolvedBlockers: [],
+    canceledBlockers: [],
     writeScopeWarnings: [],
   }
 }
@@ -543,9 +543,9 @@ describe('HubClientStore: incremental events, snapshot.reset, status bridge & bl
     expect(store.getSnapshot().snapshot?.sessions['s-1']).toBeUndefined()
     expect(store.getSnapshot().snapshot?.sessionRuntime['s-1']).toBeUndefined()
 
-    // requirement.deleted (also resets selectedRequirementId & cockpit view)
+    // requirement.deleted (also resets selectedRequirementId & requirement view)
     store.selectRequirement('req-2')
-    store.setActiveView('cockpit')
+    store.setActiveView('requirement')
     store.applyDomainEvent({
       rev: 9,
       timestamp: 2007,
@@ -618,8 +618,21 @@ describe('HubClientStore: incremental events, snapshot.reset, status bridge & bl
     ).toBe('running')
 
     expect(
-      computeSessionLiveStatus(undefined, makeRuntime('s', { active: true })),
+      computeSessionLiveStatus(undefined, makeRuntime('s', { active: true }), false),
     ).toBe('running')
+
+    // S-2: when bound to DSH sessionStatus, never fall back to host runtime.active.
+    expect(
+      computeSessionLiveStatus(
+        { ...base, running: false, completionUnread: true },
+        makeRuntime('s', { active: true }),
+        true,
+      ),
+    ).toBe('unread')
+
+    expect(
+      computeSessionLiveStatus(undefined, makeRuntime('s', { active: true }), true),
+    ).toBe('idle')
 
     expect(
       computeSessionLiveStatus({ ...base, completionUnread: true }),
@@ -698,7 +711,9 @@ describe('HubClientStore: incremental events, snapshot.reset, status bridge & bl
       ['s-blank-canceled', { running: false, pendingInteraction: undefined, completionUnread: true, completionFailed: false }],
       ['s-real-attention', { running: false, pendingInteraction: { id: 2 }, completionUnread: false, completionFailed: false }],
       ['s-real-failed', { running: false, pendingInteraction: undefined, completionUnread: false, completionFailed: true }],
+      ['s-real-running', { running: true, pendingInteraction: undefined, completionUnread: false, completionFailed: false }],
       ['s-real-unread', { running: false, pendingInteraction: undefined, completionUnread: true, completionFailed: false }],
+      ['s-other-panel', { running: true, pendingInteraction: undefined, completionUnread: false, completionFailed: false }],
     ])
     store.bindDshSessionStatus({
       getSnapshot: () => statusMap,
@@ -719,6 +734,43 @@ describe('HubClientStore: incremental events, snapshot.reset, status bridge & bl
     expect(allSummary.failedSessions.map(s => s.sessionId)).toEqual(['s-real-failed'])
     expect(allSummary.unreadSessions.map(s => s.sessionId)).toEqual(['s-real-unread'])
     expect(allSummary.repoCollisions).toHaveLength(2)
+  })
+
+  it('start() completes initial state.get before opening SSE subscription with sinceRev (M-4)', async () => {
+    const order: string[] = []
+    let resolveState!: (snap: HubStateSnapshot) => void
+    const statePromise = new Promise<HubStateSnapshot>((resolve) => {
+      resolveState = resolve
+    })
+
+    const rpc = vi.fn(async () => {
+      order.push('state.get:start')
+      const snap = await statePromise
+      order.push('state.get:done')
+      return snap
+    }) as unknown as HubRpcInvoker
+
+    let receivedSinceRev: number | undefined
+    const subscribe = vi.fn((opts: { sinceRev?: number }) => {
+      order.push('subscribe')
+      receivedSinceRev = opts.sinceRev
+      return () => {}
+    })
+
+    const store = new HubClientStore({ rpc, subscribe })
+    const stop = store.start()
+    await flushMicrotasks()
+
+    // Subscribe must NOT be called until initial state.get resolves.
+    expect(order).toEqual(['state.get:start'])
+    expect(subscribe).not.toHaveBeenCalled()
+
+    resolveState(makeSnapshot({ rev: 17 }))
+    await flushMicrotasks()
+
+    expect(order).toEqual(['state.get:start', 'state.get:done', 'subscribe'])
+    expect(receivedSinceRev).toBe(17)
+    stop()
   })
 })
 
@@ -741,7 +793,7 @@ describe('locales.ts & locale/*.json key parity', () => {
 
     const tZh = createTranslator(undefined, 'zh')
     const tEn = createTranslator(undefined, 'en')
-    expect(tZh('attention.attention', { count: 3 })).toBe('待人工处理 3')
-    expect(tEn('attention.attention', { count: 3 })).toBe('Needs attention 3')
+    expect(tZh('attention.attention', { count: 3 })).toBe('3 个等你处理')
+    expect(tEn('attention.attention', { count: 3 })).toBe('3 waiting')
   })
 })

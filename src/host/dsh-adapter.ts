@@ -3,6 +3,7 @@ import { mkdir, realpath, stat } from 'node:fs/promises'
 import type {
   ArchiveSessionsResult,
   HostDirectoryItem,
+  HubWarning,
   ProductPanel,
   Requirement,
   RequirementHealthReport,
@@ -151,7 +152,7 @@ export class DshAdapter implements DshAdapterLike {
     dirPath: string
     mountedPaths: readonly string[]
   }): Promise<EnsureWorkspaceResult> {
-    const warnings: string[] = []
+    const warnings: HubWarning[] = []
     await mkdir(input.dirPath, { recursive: true })
 
     let existingMatches: readonly DshWorkspaceLike[] = []
@@ -169,12 +170,18 @@ export class DshAdapter implements DshAdapterLike {
       try {
         await workspace.setTitle(`[${input.panelName}] ${input.requirementTitle}`)
       } catch (error: unknown) {
-        warnings.push(`Failed to set workspace title: ${String(error)}`)
+        warnings.push({
+          code: 'workspace-title-failed',
+          params: { title: `[${input.panelName}] ${input.requirementTitle}` },
+          message: `Failed to set workspace title: ${String(error)}`,
+        })
       }
     } else {
-      warnings.push(
-        `Directory "${input.dirPath}" already had an existing DSH workspace ("${workspace.title}"); reused it without overwriting its title.`,
-      )
+      warnings.push({
+        code: 'workspace-reused-existing',
+        params: { dirPath: input.dirPath, title: workspace.title },
+        message: `Directory "${input.dirPath}" already had an existing DSH workspace ("${workspace.title}"); reused it without overwriting its title.`,
+      })
     }
 
     const syncWarnings = await this.syncRequirementResources(workspace.id, input.dirPath, input.mountedPaths)
@@ -196,11 +203,15 @@ export class DshAdapter implements DshAdapterLike {
     workspaceId: string,
     dirPath: string,
     mountedPaths: readonly string[],
-  ): Promise<string[]> {
-    const warnings: string[] = []
+  ): Promise<HubWarning[]> {
+    const warnings: HubWarning[] = []
     const ws = this.workspaceRegistry.get(workspaceId)
     if (ws === undefined) {
-      warnings.push(`Workspace "${workspaceId}" no longer exists in host registry.`)
+      warnings.push({
+        code: 'workspace-missing',
+        params: { workspaceId },
+        message: `Workspace "${workspaceId}" no longer exists in host registry.`,
+      })
       return warnings
     }
 
@@ -229,7 +240,11 @@ export class DshAdapter implements DshAdapterLike {
       if (!requiredMain && !alreadyStored) {
         const exists = await isExistingDirectory(real)
         if (!exists) {
-          warnings.push(`Skipped attaching missing directory "${candidate}" to workspace resources.`)
+          warnings.push({
+            code: 'workspace-resource-missing',
+            params: { path: candidate },
+            message: `Skipped attaching missing directory "${candidate}" to workspace resources.`,
+          })
           return
         }
       }
@@ -292,8 +307,8 @@ export class DshAdapter implements DshAdapterLike {
     panelName: string
     projectName: string
     path: string
-  }): Promise<{ workspaceId: string; created: boolean; warnings: string[] }> {
-    const warnings: string[] = []
+  }): Promise<{ workspaceId: string; created: boolean; warnings: HubWarning[] }> {
+    const warnings: HubWarning[] = []
     await mkdir(input.path, { recursive: true })
     let hadExisting = false
     if (typeof this.workspaceRegistry.findByMainDirectory === 'function') {
@@ -309,7 +324,11 @@ export class DshAdapter implements DshAdapterLike {
       try {
         await ws.setTitle(`[${input.panelName}] ${input.projectName}`)
       } catch (error: unknown) {
-        warnings.push(`Failed to set project workspace title: ${String(error)}`)
+        warnings.push({
+          code: 'workspace-title-failed',
+          params: { title: `[${input.panelName}] ${input.projectName}` },
+          message: `Failed to set project workspace title: ${String(error)}`,
+        })
       }
     }
     return { workspaceId: ws.id, created: !hadExisting, warnings }

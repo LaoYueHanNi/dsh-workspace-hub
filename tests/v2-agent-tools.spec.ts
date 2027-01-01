@@ -15,6 +15,11 @@ import {
 } from '../src/shared/dag.ts'
 import { computeRepoCollisions } from '../src/shared/naming.ts'
 import {
+  allowedTargets,
+  canTransition,
+  isValidInitialRequirementStatus,
+} from '../src/shared/workflow.ts'
+import {
   HUB_SCHEMA_VERSION,
   type HubStateSnapshot,
   type ManagedSessionRecord,
@@ -269,23 +274,27 @@ function createInMemoryRuntime(): {
         status?: Requirement['status']
         priority?: Requirement['priority']
         tags?: string[]
-        projectIds: string[]
+        projectIds?: string[]
         initialTasks?: Array<{ title: string; blockedBy?: string[] }>
       }) => {
         const panel = panels.find(p => p.id === input.panelId)
         if (panel === undefined) throw createHubError('not-found', `Panel "${input.panelId}" not found`)
+        const status = input.status ?? 'shaping'
+        if (!isValidInitialRequirementStatus(status)) {
+          throw createHubError('bad-request', `Invalid initial requirement status "${status}"`)
+        }
         const id = `req_${reqSeq++}`
         const req: Requirement = {
           id,
           panelId: panel.id,
           title: input.title,
           ...(input.description !== undefined ? { description: input.description } : {}),
-          status: input.status ?? 'shaping',
+          status,
           ...(input.priority !== undefined ? { priority: input.priority } : {}),
           ...(input.tags !== undefined ? { tags: input.tags } : {}),
           dirPath: `${panel.panelRoot}/${id}`,
           workspaceId: `ws_${id}`,
-          projects: input.projectIds.map((pid) => {
+          projects: (input.projectIds ?? []).map((pid) => {
             const p = panel.projects.find(item => item.id === pid)
             if (p === undefined) throw createHubError('not-found', `Project "${pid}" not found`)
             return {
@@ -330,6 +339,13 @@ function createInMemoryRuntime(): {
       }) => {
         const req = requirements.find(r => r.id === input.requirementId)
         if (req === undefined) throw createHubError('not-found', `Requirement "${input.requirementId}" not found`)
+        if (input.status !== undefined && input.status !== req.status && !canTransition(req.status, input.status)) {
+          throw createHubError(
+            'requirement-invalid-transition',
+            `Cannot transition requirement "${req.id}" from "${req.status}" to "${input.status}"`,
+            { from: req.status, to: input.status, allowed: [...allowedTargets(req.status)] },
+          )
+        }
         if (input.title !== undefined) req.title = input.title
         if (input.description === null) delete req.description
         else if (input.description !== undefined) req.description = input.description
@@ -405,23 +421,36 @@ function createInMemoryRuntime(): {
           summary: computeTaskSummary(computeTaskViews(raw)),
         }
       },
-      upsertTasks: async (input: {
-        requirementId: string
-        items: Array<{
-          id?: string
-          expectedRevision?: number
-          title?: string
-          status?: WorkTask['status']
-          projectId?: string | null
-          blockedBy?: string[]
-          writeScopes?: string[]
-        }>
-      }) => {
-        const current = [...(tasksByReq.get(input.requirementId) ?? [])]
+      upsertTasks: async (
+        input: {
+          requirementId: string
+          items: Array<{
+            id?: string
+            expectedRevision?: number
+            title?: string
+            status?: WorkTask['status']
+            projectId?: string | null
+            blockedBy?: string[]
+            writeScopes?: string[]
+            blockedReason?: string | null
+          }>
+        },
+        options?: { requireExpectedRevision?: boolean },
+      ) => {
+        const previous = [...(tasksByReq.get(input.requirementId) ?? [])]
+        const beforeReadyIds = new Set(computeTaskViews(previous).filter(v => v.ready).map(v => v.id))
+        const current = [...previous]
+        const changedIds: string[] = []
         for (const item of input.items) {
           const idx = item.id !== undefined ? current.findIndex(t => t.id === item.id) : -1
           if (idx >= 0) {
             const existing = current[idx]!
+            if (options?.requireExpectedRevision === true && item.expectedRevision === undefined) {
+              throw createHubError(
+                'bad-request',
+                `Task "${existing.id}" update requires expectedRevision; re-read with task_ready first`,
+              )
+            }
             if (item.expectedRevision !== undefined && item.expectedRevision !== existing.revision) {
               throw createHubError(
                 'task-revision-conflict',
@@ -439,7 +468,10 @@ function createInMemoryRuntime(): {
             }
             if (item.projectId === null) delete updated.projectId
             else if (item.projectId !== undefined) updated.projectId = item.projectId
+            if (item.blockedReason === null) delete updated.blockedReason
+            else if (item.blockedReason !== undefined) updated.blockedReason = item.blockedReason
             current[idx] = updated
+            changedIds.push(updated.id)
           } else {
             const newId = item.id ?? `T-${taskSeq++}`
             current.push({
@@ -451,14 +483,16 @@ function createInMemoryRuntime(): {
               ...(typeof item.projectId === 'string' ? { projectId: item.projectId } : {}),
               blockedBy: item.blockedBy ?? [],
               writeScopes: item.writeScopes ?? [],
+              ...(typeof item.blockedReason === 'string' ? { blockedReason: item.blockedReason } : {}),
               acceptanceCriteria: [],
               sessionIds: [],
               createdAt: 300,
               updatedAt: 300,
             })
+            changedIds.push(newId)
           }
         }
-        const dagCheck = validateTaskDag(current)
+        const dagCheck = validateTaskDag(current, { previous })
         if (!dagCheck.ok) {
           if (dagCheck.reason === 'cycle' || dagCheck.reason === 'self-loop') {
             throw createHubError('task-cycle-detected', dagCheck.message)
@@ -467,37 +501,163 @@ function createInMemoryRuntime(): {
         }
         tasksByReq.set(input.requirementId, current)
         const views = computeTaskViews(current)
-        return { tasks: views, summary: computeTaskSummary(views), warnings: [] }
+        const changedSet = new Set(changedIds)
+        return {
+          tasks: views,
+          changedTasks: views.filter(v => changedSet.has(v.id)),
+          newlyReadyTasks: views.filter(v => v.ready && !beforeReadyIds.has(v.id)),
+          summary: computeTaskSummary(views),
+          warnings: [],
+        }
       },
-      getReadySummary: async (requirementId: string, projectId?: string) => {
+      getReadySummary: async (
+        requirementId: string,
+        projectId?: string,
+        options?: { includeAll?: boolean },
+      ) => {
         const raw = tasksByReq.get(requirementId) ?? []
         const allViews = computeTaskViews(raw)
         const filtered = projectId === undefined ? allViews : allViews.filter(v => v.projectId === projectId)
         return {
           readyTasks: filtered.filter(v => v.ready),
           inProgressTasks: filtered.filter(v => v.status === 'in_progress'),
-          blockedTasks: filtered.filter(v => v.status === 'blocked' || (v.status === 'pending' && !v.ready)),
+          blockedTasks: filtered.filter(
+            v =>
+              (v.blockedReason !== undefined && v.blockedReason.trim() !== '')
+              || (v.status === 'pending' && !v.ready),
+          ),
+          ...(options?.includeAll === true ? { allTasks: filtered } : {}),
           summary: computeTaskSummary(filtered),
         }
+      },
+      claimTask: async (input: {
+        requirementId: string
+        taskId: string
+        sessionId: string
+        expectedRevision?: number
+        reassign?: boolean
+      }) => {
+        const current = [...(tasksByReq.get(input.requirementId) ?? [])]
+        const idx = current.findIndex(t => t.id === input.taskId)
+        if (idx < 0) throw createHubError('not-found', `Task "${input.taskId}" not found`)
+        const target = current[idx]!
+        if (input.expectedRevision !== undefined && input.expectedRevision !== target.revision) {
+          throw createHubError('task-revision-conflict', `Task "${target.id}" revision mismatch`)
+        }
+        if (
+          target.ownerSessionId !== undefined
+          && target.ownerSessionId !== input.sessionId
+          && input.reassign !== true
+        ) {
+          throw createHubError(
+            'task-already-claimed',
+            `Task "${target.id}" is already claimed by session "${target.ownerSessionId}"`,
+          )
+        }
+        const viewsBefore = computeTaskViews(current)
+        const viewBefore = viewsBefore[idx]!
+        if (target.status === 'pending' && !viewBefore.ready) {
+          throw createHubError('task-not-ready', `Task "${target.id}" is not ready`)
+        }
+        const nextSessions = target.sessionIds.includes(input.sessionId)
+          ? target.sessionIds
+          : [...target.sessionIds, input.sessionId]
+        current[idx] = {
+          ...target,
+          revision: target.revision + 1,
+          status: 'in_progress',
+          ownerSessionId: input.sessionId,
+          sessionIds: nextSessions,
+          updatedAt: 350,
+        }
+        tasksByReq.set(input.requirementId, current)
+        const viewsAfter = computeTaskViews(current)
+        return {
+          task: viewsAfter[idx]!,
+          summary: computeTaskSummary(viewsAfter),
+        }
+      },
+      dispatchTasks: async (input: {
+        requirementId: string
+        taskIds: string[]
+        autoPrompt: boolean
+        reassign?: boolean
+      }) => {
+        const current = [...(tasksByReq.get(input.requirementId) ?? [])]
+        const views = computeTaskViews(current)
+        const dispatched: Array<{
+          taskId: string
+          sessionId: string
+          workspaceId: string
+          prompted: boolean
+          record: ManagedSessionRecord
+        }> = []
+        const failed: Array<{ taskId: string; code: string; message: string }> = []
+        for (const taskId of input.taskIds) {
+          const idx = current.findIndex(t => t.id === taskId)
+          if (idx < 0) {
+            failed.push({ taskId, code: 'not-found', message: `Task "${taskId}" not found` })
+            continue
+          }
+          const view = views[idx]!
+          if (!view.ready) {
+            failed.push({ taskId, code: 'task-not-ready', message: `Task "${taskId}" is not ready` })
+            continue
+          }
+          const sid = `sess_disp_${taskId}`
+          current[idx] = {
+            ...current[idx]!,
+            revision: current[idx]!.revision + 1,
+            status: 'in_progress',
+            ownerSessionId: sid,
+            sessionIds: [...current[idx]!.sessionIds, sid],
+            updatedAt: 360,
+          }
+          dispatched.push({
+            taskId,
+            sessionId: sid,
+            workspaceId: 'ws_req_1',
+            prompted: input.autoPrompt,
+            record: {
+              sessionId: sid,
+              scope: 'requirement',
+              panelId: 'panel_1',
+              requirementId: input.requirementId,
+              role: 'project-focus',
+              taskId,
+              source: 'task-dispatch',
+              boundAt: 360,
+            },
+          })
+        }
+        tasksByReq.set(input.requirementId, current)
+        return { dispatched, failed, warnings: [] }
       },
       handoffTask: async (
         input: {
           requirementId: string
           taskId: string
           expectedRevision?: number
-          status: 'done' | 'in_review' | 'blocked'
+          status: 'done' | 'blocked'
           summary: string
           verification?: string
           artifacts?: string[]
           completedCriteriaIndices?: number[]
         },
-        options?: { callerSessionId?: string },
+        options?: { callerSessionId?: string; requireRevisionForNonOwner?: boolean },
       ) => {
         const current = [...(tasksByReq.get(input.requirementId) ?? [])]
         const beforeReadyIds = new Set(computeTaskViews(current).filter(v => v.ready).map(v => v.id))
         const idx = current.findIndex(t => t.id === input.taskId)
         if (idx < 0) throw createHubError('not-found', `Task "${input.taskId}" not found`)
         const target = current[idx]!
+        const isOwner = options?.callerSessionId !== undefined && target.ownerSessionId === options.callerSessionId
+        if (options?.requireRevisionForNonOwner === true && !isOwner && input.expectedRevision === undefined) {
+          throw createHubError(
+            'bad-request',
+            `Non-owner handoff for task "${target.id}" requires expectedRevision`,
+          )
+        }
         if (input.expectedRevision !== undefined && input.expectedRevision !== target.revision) {
           throw createHubError(
             'task-revision-conflict',
@@ -512,10 +672,10 @@ function createInMemoryRuntime(): {
           ? [...target.sessionIds, options.callerSessionId]
           : target.sessionIds
 
-        current[idx] = {
+        const nextTask: WorkTask = {
           ...target,
           revision: target.revision + 1,
-          status: input.status,
+          status: input.status === 'done' ? 'done' : 'in_progress',
           acceptanceCriteria: criteria,
           sessionIds: nextSessionIds,
           handoff: {
@@ -526,6 +686,12 @@ function createInMemoryRuntime(): {
           },
           updatedAt: 400,
         }
+        if (input.status === 'done') {
+          delete nextTask.blockedReason
+        } else {
+          nextTask.blockedReason = input.summary
+        }
+        current[idx] = nextTask
         tasksByReq.set(input.requirementId, current)
         const afterViews = computeTaskViews(current)
         const updatedView = afterViews.find(v => v.id === input.taskId)!
@@ -570,8 +736,8 @@ function createInMemoryRuntime(): {
   }
 }
 
-describe('V2 agent-tools: 7 host-independent tools', () => {
-  it('registers all 7 independent tools with valid DSH JSON Schema nodes and disposes cleanly', () => {
+describe('V2 agent-tools: 9 host-independent tools', () => {
+  it('registers all 9 independent tools with valid DSH JSON Schema nodes and disposes cleanly', () => {
     const { services } = createInMemoryRuntime()
     const registeredNames: string[] = []
     const disposedNames: string[] = []
@@ -609,14 +775,16 @@ describe('V2 agent-tools: 7 host-independent tools', () => {
       'requirement_session_bind',
       'task_upsert',
       'task_ready',
+      'task_dispatch',
+      'task_claim',
       'task_handoff',
     ])
 
     dispose()
-    expect(disposedNames).toHaveLength(7)
+    expect(disposedNames).toHaveLength(9)
   })
 
-  it('panel_overview returns repoCollisions, task summaries, and filters blank sessions from sessionTree', async () => {
+  it('panel_overview returns compact selectedRequirement (counts + ready/inProgress + artifactCount), repoCollisions, and filters blank sessions (S-6)', async () => {
     const { services } = createInMemoryRuntime()
     const tools = new Map(createAgentTools(services).map(t => [t.name, t]))
 
@@ -630,7 +798,11 @@ describe('V2 agent-tools: 7 host-independent tools', () => {
         id: string
         sessionTree: Array<{ sessionId: string; children: Array<{ sessionId: string }> }>
         taskSummary: { total: number; inProgress: number }
-        artifacts: string[]
+        readyTasks: Array<{ id: string }>
+        inProgressTasks: Array<{ id: string }>
+        artifactCount: number
+        tasks?: unknown
+        artifacts?: unknown
       }
     }
 
@@ -645,7 +817,11 @@ describe('V2 agent-tools: 7 host-independent tools', () => {
     expect(overview.selectedRequirement.sessionTree[0]?.sessionId).toBe('s_coord')
     expect(overview.selectedRequirement.sessionTree[0]?.children.map(c => c.sessionId)).toEqual(['s_worker'])
     expect(overview.selectedRequirement.taskSummary.total).toBe(2)
-    expect(overview.selectedRequirement.artifacts).toEqual(['spec.md'])
+    expect(overview.selectedRequirement.inProgressTasks.map(t => t.id)).toEqual(['T-1'])
+    expect(overview.selectedRequirement.readyTasks).toEqual([])
+    expect(overview.selectedRequirement.artifactCount).toBe(1)
+    expect(overview.selectedRequirement.tasks).toBeUndefined()
+    expect(overview.selectedRequirement.artifacts).toBeUndefined()
 
     // includeCompleted: true includes req_done.
     const withDone = await tools.get('panel_overview')!.execute(
@@ -655,9 +831,17 @@ describe('V2 agent-tools: 7 host-independent tools', () => {
     expect(withDone.requirements.map(r => r.id)).toContain('req_done')
   })
 
-  it('requirement_create defaults status to shaping with initialTasks and requirement_update clears nullable fields', async () => {
+  it('requirement_create allows omitting projectIds, defaults status to shaping, and requirement_update enforces stage transitions & nullable clears (S-3)', async () => {
     const { services, state } = createInMemoryRuntime()
     const tools = new Map(createAgentTools(services).map(t => [t.name, t]))
+
+    // Omitting projectIds succeeds cleanly.
+    const noProjects = await tools.get('requirement_create')!.execute(
+      { title: 'Quick Exploration' },
+      { agent: { session: { id: 's_disc' } } } as never,
+    ) as { requirementId: string; status: string; mountedProjects: unknown[] }
+    expect(noProjects.status).toBe('shaping')
+    expect(noProjects.mountedProjects).toEqual([])
 
     const created = await tools.get('requirement_create')!.execute(
       {
@@ -673,6 +857,18 @@ describe('V2 agent-tools: 7 host-independent tools', () => {
     expect(created.status).toBe('shaping')
     expect(created.tasks).toHaveLength(1)
     expect(created.tasks[0]?.ready).toBe(true)
+
+    // Illegal jump shaping -> completed throws requirement-invalid-transition with allowed list.
+    await expect(
+      tools.get('requirement_update')!.execute(
+        { requirementId: created.requirementId, status: 'completed' },
+        { agent: { session: { id: 's_disc' } } } as never,
+      ),
+    ).rejects.toSatisfy((err: unknown) =>
+      err instanceof HubDomainError
+      && err.code === 'requirement-invalid-transition'
+      && Array.isArray(err.details?.allowed),
+    )
 
     // requirement_update clears description & priority via explicit null and adds proj_api.
     const updated = await tools.get('requirement_update')!.execute(
@@ -730,11 +926,11 @@ describe('V2 agent-tools: 7 host-independent tools', () => {
     )
   })
 
-  it('task_upsert, task_ready, and task_handoff enforce CAS/DAG errors and unlock downstream ready tasks', async () => {
+  it('task_upsert, task_ready, task_claim, task_dispatch, and task_handoff enforce CAS/DAG/ownership rules (S-4 + S-6)', async () => {
     const { services } = createInMemoryRuntime()
     const tools = new Map(createAgentTools(services).map(t => [t.name, t]))
 
-    // 1. Upsert overlapping task -> surfaces writeScopeWarnings.
+    // 1. Upsert returns only changed tasks + newlyReadyTasks and surfaces writeScopeWarnings.
     const upserted = await tools.get('task_upsert')!.execute(
       {
         items: [
@@ -748,13 +944,30 @@ describe('V2 agent-tools: 7 host-independent tools', () => {
       { agent: { session: { id: 's_coord' } } } as never,
     ) as {
       tasks: Array<{ id: string; ready: boolean }>
+      newlyReadyTasks: Array<{ id: string }>
       writeScopeWarnings: Array<{ taskId: string }>
     }
 
-    expect(upserted.tasks.some(t => t.id === 'T-3' && t.ready)).toBe(true)
+    expect(upserted.tasks.map(t => t.id)).toEqual(['T-3'])
+    expect(upserted.tasks[0]?.ready).toBe(true)
+    expect(upserted.newlyReadyTasks.map(t => t.id)).toEqual(['T-3'])
     expect(upserted.writeScopeWarnings.some(w => w.taskId === 'T-3')).toBe(true)
 
-    // 2. CAS revision conflict gives actionable guidance pointing to task_ready / panel_overview.
+    // 2. Updating existing task without expectedRevision fails with 400 bad-request.
+    await expect(
+      tools.get('task_upsert')!.execute(
+        {
+          items: [{ id: 'T-1', title: 'Missing revision' }],
+        },
+        { agent: { session: { id: 's_coord' } } } as never,
+      ),
+    ).rejects.toSatisfy((err: unknown) =>
+      err instanceof HubDomainError
+      && err.code === 'bad-request'
+      && err.message.includes('task_ready'),
+    )
+
+    // 3. CAS revision conflict gives actionable guidance pointing to task_ready.
     await expect(
       tools.get('task_upsert')!.execute(
         {
@@ -765,15 +978,14 @@ describe('V2 agent-tools: 7 host-independent tools', () => {
     ).rejects.toSatisfy((err: unknown) =>
       err instanceof HubDomainError
       && err.code === 'task-revision-conflict'
-      && err.message.includes('task_ready')
-      && err.message.includes('panel_overview'),
+      && err.message.includes('task_ready'),
     )
 
-    // 3. Cycle dependency fails with task-cycle-detected.
+    // 4. Cycle dependency fails with task-cycle-detected.
     await expect(
       tools.get('task_upsert')!.execute(
         {
-          items: [{ id: 'T-1', blockedBy: ['T-2'] }],
+          items: [{ id: 'T-1', expectedRevision: 1, blockedBy: ['T-2'] }],
         },
         { agent: { session: { id: 's_coord' } } } as never,
       ),
@@ -781,22 +993,59 @@ describe('V2 agent-tools: 7 host-independent tools', () => {
       err instanceof HubDomainError && err.code === 'task-cycle-detected',
     )
 
-    // 4. task_ready reports T-3 as ready, T-1 as in_progress, T-2 as blocked.
+    // 5. task_ready reports T-3 as ready, T-1 as in_progress, T-2 as blocked; includeAll returns allTasks.
     const readyBefore = await tools.get('task_ready')!.execute(
-      {},
+      { includeAll: true },
       { agent: { session: { id: 's_coord' } } } as never,
     ) as {
       readyTasks: Array<{ id: string }>
       inProgressTasks: Array<{ id: string }>
       blockedTasks: Array<{ id: string }>
+      allTasks: Array<{ id: string }>
       writeScopeWarnings: unknown[]
     }
     expect(readyBefore.readyTasks.map(t => t.id)).toEqual(['T-3'])
     expect(readyBefore.inProgressTasks.map(t => t.id)).toEqual(['T-1'])
     expect(readyBefore.blockedTasks.map(t => t.id)).toEqual(['T-2'])
+    expect(readyBefore.allTasks.map(t => t.id)).toEqual(['T-1', 'T-2', 'T-3'])
     expect(readyBefore.writeScopeWarnings.length).toBeGreaterThan(0)
 
-    // 5. task_handoff called from s_worker WITHOUT explicit requirementId or taskId -> infers both & unlocks T-2!
+    // 6. task_claim claims T-3 for s_blank; another session trying to claim T-3 without reassign fails with task-already-claimed.
+    const claimed = await tools.get('task_claim')!.execute(
+      { taskId: 'T-3' },
+      { agent: { session: { id: 's_blank' } } } as never,
+    ) as { task: { id: string; status: string; ownerSessionId?: string } }
+    expect(claimed.task.status).toBe('in_progress')
+    expect(claimed.task.ownerSessionId).toBe('s_blank')
+
+    await expect(
+      tools.get('task_claim')!.execute(
+        { taskId: 'T-3' },
+        { agent: { session: { id: 's_worker' } } } as never,
+      ),
+    ).rejects.toSatisfy((err: unknown) =>
+      err instanceof HubDomainError && err.code === 'task-already-claimed',
+    )
+
+    // 7. Non-owner handoff without expectedRevision fails with bad-request.
+    await expect(
+      tools.get('task_handoff')!.execute(
+        { taskId: 'T-1', status: 'blocked', summary: 'Blocked by API quota' },
+        { agent: { session: { id: 's_coord' } } } as never,
+      ),
+    ).rejects.toSatisfy((err: unknown) =>
+      err instanceof HubDomainError && err.code === 'bad-request',
+    )
+
+    // 8. Owner handoff with status='blocked' keeps task in_progress and sets blockedReason.
+    const blockedHandoff = await tools.get('task_handoff')!.execute(
+      { status: 'blocked', summary: 'Need KMS key' },
+      { agent: { session: { id: 's_worker' } } } as never,
+    ) as { task: { id: string; status: string; blockedReason?: string } }
+    expect(blockedHandoff.task.status).toBe('in_progress')
+    expect(blockedHandoff.task.blockedReason).toBe('Need KMS key')
+
+    // 9. task_handoff called from s_worker WITHOUT explicit requirementId or taskId -> marks done, clears blockedReason, & unlocks T-2!
     const handoff = await tools.get('task_handoff')!.execute(
       {
         status: 'done',
@@ -807,13 +1056,28 @@ describe('V2 agent-tools: 7 host-independent tools', () => {
       },
       { agent: { session: { id: 's_worker' } } } as never,
     ) as {
-      task: { id: string; status: string; acceptanceCriteria: Array<{ done: boolean }> }
+      task: { id: string; status: string; blockedReason?: string; acceptanceCriteria: Array<{ done: boolean }> }
       newlyReadyTasks: Array<{ id: string }>
     }
 
     expect(handoff.task.id).toBe('T-1')
     expect(handoff.task.status).toBe('done')
+    expect(handoff.task.blockedReason).toBeUndefined()
     expect(handoff.task.acceptanceCriteria.every(c => c.done)).toBe(true)
     expect(handoff.newlyReadyTasks.map(t => t.id)).toEqual(['T-2'])
+
+    // 10. task_dispatch dispatches ready T-2 and reports non-ready T-1 in failed.
+    const dispatched = await tools.get('task_dispatch')!.execute(
+      { taskIds: ['T-2', 'T-1'] },
+      { agent: { session: { id: 's_coord' } } } as never,
+    ) as {
+      dispatched: Array<{ taskId: string; prompted: boolean }>
+      failed: Array<{ taskId: string; code: string }>
+    }
+    expect(dispatched.dispatched.map(d => d.taskId)).toEqual(['T-2'])
+    expect(dispatched.dispatched[0]?.prompted).toBe(true)
+    expect(dispatched.failed).toEqual([
+      expect.objectContaining({ taskId: 'T-1', code: 'task-not-ready' }),
+    ])
   })
 })

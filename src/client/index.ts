@@ -178,7 +178,7 @@ export function apply(ctx: ClientContext): void {
   const openWorkbenchRequirement = (panelId: string, requirementId: string): void => {
     hubStore.selectPanel(panelId)
     hubStore.selectRequirement(requirementId)
-    hubStore.setActiveView('cockpit')
+    hubStore.setActiveView('requirement')
     clientCtx.layout.selectPanel(WORKSPACE_HUB_PANEL_ID)
   }
 

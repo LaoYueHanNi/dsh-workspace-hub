@@ -9,7 +9,8 @@ import {
   type ParsedGantt,
 } from '../../shared/mermaid.ts'
 import type { PlanDiagramEntry, Requirement, WorkTaskView } from '../../shared/types.ts'
-import { hubApi, HubRpcError } from '../api.ts'
+import { hubApi } from '../api.ts'
+import { formatHubError } from '../format-feedback.ts'
 import type { LocaleKey, TranslateFn } from '../locales.ts'
 import type { HubClientStore, SessionLiveStatusKind } from '../store/hub-store.ts'
 import graphCss from '../styles/graphs.module.css'
@@ -27,6 +28,15 @@ interface TaskVisualStyle {
 }
 
 function getTaskVisualStyle(task: WorkTaskView, t: TranslateFn): TaskVisualStyle {
+  if (task.status !== 'done' && task.status !== 'canceled' && task.blockedReason !== undefined && task.blockedReason.trim() !== '') {
+    return {
+      stroke: 'var(--dsw-alias-state-error-primary, #dc2626)',
+      fill: 'color-mix(in srgb, var(--dsw-alias-state-error-primary, #dc2626) 9%, var(--dsw-alias-bg-layer-2, #ffffff))',
+      badgeBg: 'color-mix(in srgb, var(--dsw-alias-state-error-primary, #dc2626) 14%, transparent)',
+      badgeFg: 'var(--dsw-alias-state-error-primary, #dc2626)',
+      label: t('task.stuckBadge'),
+    }
+  }
   if (task.status === 'pending' && task.ready) {
     return {
       stroke: '#0891b2',
@@ -52,22 +62,6 @@ function getTaskVisualStyle(task: WorkTaskView, t: TranslateFn): TaskVisualStyle
         badgeBg: 'color-mix(in srgb, var(--dsw-alias-state-business-primary, #2563eb) 14%, transparent)',
         badgeFg: 'var(--dsw-alias-state-business-primary, #2563eb)',
         label: t('task.status.in_progress'),
-      }
-    case 'in_review':
-      return {
-        stroke: '#7c3aed',
-        fill: 'color-mix(in srgb, #7c3aed 9%, var(--dsw-alias-bg-layer-2, #ffffff))',
-        badgeBg: 'color-mix(in srgb, #7c3aed 14%, transparent)',
-        badgeFg: '#7c3aed',
-        label: t('task.status.in_review'),
-      }
-    case 'blocked':
-      return {
-        stroke: 'var(--dsw-alias-state-error-primary, #dc2626)',
-        fill: 'color-mix(in srgb, var(--dsw-alias-state-error-primary, #dc2626) 9%, var(--dsw-alias-bg-layer-2, #ffffff))',
-        badgeBg: 'color-mix(in srgb, var(--dsw-alias-state-error-primary, #dc2626) 14%, transparent)',
-        badgeFg: 'var(--dsw-alias-state-error-primary, #dc2626)',
-        label: t('task.status.blocked'),
       }
     case 'done':
       return {
@@ -105,14 +99,6 @@ function liveStatusColor(status: SessionLiveStatusKind): string {
 
 function truncateText(text: string, maxChars: number): string {
   return text.length > maxChars ? `${text.slice(0, maxChars - 1)}…` : text
-}
-
-function formatRpcError(err: unknown, t: TranslateFn): string {
-  if (err instanceof HubRpcError) {
-    const key = `errors.${err.code}` as LocaleKey
-    return `${t(key)} (${err.message})`
-  }
-  return err instanceof Error ? err.message : String(err)
 }
 
 interface LiveTaskDagSvgProps {
@@ -750,7 +736,8 @@ export function PlanDiagramView({
       })
       .catch((err: unknown) => {
         if (!cancelled) {
-          onNotify('error', formatRpcError(err, t))
+          const formatted = formatHubError(err, t)
+          onNotify('error', formatted.message, formatted.detail !== undefined ? { detail: formatted.detail } : undefined)
         }
       })
       .finally(() => {
@@ -892,12 +879,8 @@ export function PlanDiagramView({
               {t('task.status.in_progress')}
             </span>
             <span className={graphCss.legendItem}>
-              <span className={graphCss.legendDot} style={{ background: '#7c3aed' }} />
-              {t('task.status.in_review')}
-            </span>
-            <span className={graphCss.legendItem}>
               <span className={graphCss.legendDot} style={{ background: 'var(--dsw-alias-state-error-primary, #dc2626)' }} />
-              {t('task.status.blocked')}
+              {t('task.stuckBadge')}
             </span>
             <span className={graphCss.legendItem}>
               <span className={graphCss.legendDot} style={{ background: 'var(--dsw-alias-state-success-primary, #16a34a)' }} />

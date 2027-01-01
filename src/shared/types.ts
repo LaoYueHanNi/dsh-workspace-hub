@@ -13,10 +13,36 @@ export type HubErrorCode =
   | 'session-ownership-conflict'
   | 'task-revision-conflict'
   | 'task-cycle-detected'
+  | 'task-not-ready'
+  | 'task-already-claimed'
+  | 'requirement-invalid-transition'
+  | 'requirement-dir-unavailable'
   | 'worktree-branch-conflict'
   | 'worktree-service-unavailable'
   | 'prompt-dispatch-unavailable'
   | 'internal-error'
+
+export type HubWarningCode =
+  | 'write-scope-overlap'
+  | 'write-scope-batch-overlap'
+  | 'agents-md-malformed-markers'
+  | 'manifest-sync-failed'
+  | 'worktree-service-unavailable'
+  | 'worktree-already-absent'
+  | 'worktree-removed-project-leftover'
+  | 'workspace-reused-existing'
+  | 'workspace-title-failed'
+  | 'workspace-missing'
+  | 'workspace-resource-missing'
+  | 'focus-workspace-unregister-failed'
+  | 'tasks-corrupt-backup'
+
+export interface HubWarning {
+  code: HubWarningCode
+  params?: Record<string, string | number>
+  /** English fallback message for host logs and Agent tools. */
+  message: string
+}
 
 export type RequirementStatus =
   | 'triage'
@@ -31,9 +57,7 @@ export type PriorityLevel = 'urgent' | 'high' | 'medium' | 'low'
 export type WorkTaskStatus =
   | 'pending'
   | 'in_progress'
-  | 'in_review'
   | 'done'
-  | 'blocked'
   | 'canceled'
 
 export type PlanArtifactKind = 'flowchart' | 'gantt' | 'mixed'
@@ -149,6 +173,8 @@ export interface WorkTask {
   ownerSessionId?: string
   /** All historical session IDs that participated in this task. */
   sessionIds: string[]
+  /** Optional reason explaining why this task is currently stuck/blocked. */
+  blockedReason?: string
   handoff?: WorkTaskHandoff
   createdAt: number
   updatedAt: number
@@ -162,10 +188,12 @@ export interface WorkTaskWriteScopeWarning {
 
 /** Derived in-memory task view computed from WorkTask records (never persisted). */
 export interface WorkTaskView extends WorkTask {
-  /** True when status is `pending` and every task in `blockedBy` is `done`. */
+  /** True when status is `pending`, not manually blocked, and every non-canceled task in `blockedBy` is `done`. */
   ready: boolean
-  /** Blocker task IDs whose status is not yet `done`. */
+  /** Blocker task IDs whose status is neither `done` nor `canceled`. */
   unresolvedBlockers: string[]
+  /** Blocker task IDs whose status is `canceled` (treated as satisfied, surfaced for visibility). */
+  canceledBlockers: string[]
   /** Non-blocking warnings for overlapping `writeScopes` with other `in_progress` tasks in the same requirement. */
   writeScopeWarnings: WorkTaskWriteScopeWarning[]
 }
@@ -175,10 +203,12 @@ export interface RequirementTaskSummary {
   pending: number
   ready: number
   inProgress: number
-  inReview: number
   done: number
+  /** Count of non-terminal tasks carrying a non-empty `blockedReason`. */
   blocked: number
   canceled: number
+  /** True when the requirement directory or `tasks.jsonl` could not be accessed. */
+  unavailable?: boolean
 }
 
 export type ManagedSessionScope = 'panel-discussion' | 'requirement'
@@ -312,6 +342,7 @@ export interface SessionRuntimeInfo {
   workspaceId?: string
   archived: boolean
   pinned: boolean
+  /** Sampled at `state.get` time; fallback only when host `uiSession:sessionStatus` is unavailable. */
   active: boolean
   /** DSH list metadata: true while this session has not started any turn (empty draft). */
   blank?: boolean
@@ -483,6 +514,7 @@ export interface CreateWorkTaskInput {
   blockedBy?: string[]
   writeScopes?: string[]
   acceptanceCriteria?: WorkTaskAcceptanceCriterion[]
+  blockedReason?: string
 }
 
 export interface UpsertWorkTaskItem {
@@ -496,6 +528,7 @@ export interface UpsertWorkTaskItem {
   blockedBy?: string[]
   writeScopes?: string[]
   acceptanceCriteria?: WorkTaskAcceptanceCriterion[]
+  blockedReason?: string | null
 }
 
 export interface CreateRequirementInput {
@@ -508,7 +541,7 @@ export interface CreateRequirementInput {
   dirMode?: 'auto' | 'custom' | 'existing'
   dirName?: string
   existingDirPath?: string
-  projectIds: string[]
+  projectIds?: string[]
   enableWorktree?: boolean
   branchName?: string
   baseBranches?: Record<string, string>
@@ -531,7 +564,7 @@ export interface TaskHandoffInput {
   requirementId: string
   taskId: string
   expectedRevision?: number
-  status: 'done' | 'in_review' | 'blocked'
+  status: 'done' | 'blocked'
   summary: string
   verification?: string
   artifacts?: string[]
@@ -543,6 +576,7 @@ export interface TaskDispatchInput {
   taskIds: string[]
   autoPrompt: boolean
   customPromptPrefix?: string
+  reassign?: boolean
 }
 
 export interface TaskDispatchItemResult {
@@ -551,6 +585,13 @@ export interface TaskDispatchItemResult {
   workspaceId: string
   prompted: boolean
   record: ManagedSessionRecord
+}
+
+export interface TaskDispatchFailure {
+  taskId: string
+  code: HubErrorCode
+  message: string
+  details?: Record<string, unknown>
 }
 
 export interface HubRpcPayloadMap {
@@ -597,32 +638,36 @@ export interface HubRpcPayloadMap {
 
 export interface HubRpcResultMap {
   'state.get': HubStateSnapshot
-  'panel.create': { panel: ProductPanel; warnings: string[] }
-  'panel.update': { panel: ProductPanel; warnings: string[] }
+  'panel.create': { panel: ProductPanel; warnings: HubWarning[] }
+  'panel.update': { panel: ProductPanel; warnings: HubWarning[] }
   'panel.delete': { deletedRequirementIds: string[]; unboundSessionIds: string[] }
   'panel.discussionSession': { sessionId: string; workspaceId: string; record: ManagedSessionRecord }
-  'requirement.create': { requirement: Requirement; tasks: WorkTaskView[]; warnings: string[] }
-  'requirement.update': { requirement: Requirement; warnings: string[] }
+  'requirement.create': { requirement: Requirement; tasks: WorkTaskView[]; warnings: HubWarning[] }
+  'requirement.update': { requirement: Requirement; warnings: HubWarning[] }
   'requirement.delete': { deleted: boolean; unboundSessionIds: string[] }
-  'requirement.rebuildWorkspace': { requirement: Requirement; warnings: string[] }
+  'requirement.rebuildWorkspace': { requirement: Requirement; warnings: HubWarning[] }
   'requirement.inspectHealth': RequirementHealthReport
   'requirement.inspectChanges': RequirementDeliverySummary
   'task.list': { requirementId: string; tasks: WorkTaskView[]; summary: RequirementTaskSummary }
-  'task.upsert': { tasks: WorkTaskView[]; summary: RequirementTaskSummary; warnings: string[] }
+  'task.upsert': { tasks: WorkTaskView[]; summary: RequirementTaskSummary; warnings: HubWarning[] }
   'task.delete': { deleted: boolean; tasks: WorkTaskView[]; summary: RequirementTaskSummary }
   'task.handoff': { task: WorkTaskView; newlyReadyTasks: WorkTaskView[]; summary: RequirementTaskSummary }
-  'task.dispatch': { dispatched: TaskDispatchItemResult[]; warnings: string[] }
+  'task.dispatch': {
+    dispatched: TaskDispatchItemResult[]
+    failed: TaskDispatchFailure[]
+    warnings: HubWarning[]
+  }
   'session.create': { sessionId: string; workspaceId: string; record: ManagedSessionRecord }
   'session.bind': { action: 'bind' | 'unbind'; record?: ManagedSessionRecord; unbound?: boolean }
   'session.archive': ArchiveSessionsResult
   'session.unarchive': UnarchiveSessionsResult
   'worktree.inspect': WorktreeInspectItem[]
-  'worktree.enable': { requirement: Requirement; warnings: string[] }
+  'worktree.enable': { requirement: Requirement; warnings: HubWarning[] }
   'worktree.clean': {
     requirement: Requirement
     removedPaths: string[]
     deletedFocusWorkspaceIds: string[]
-    warnings: string[]
+    warnings: HubWarning[]
   }
   'artifacts.list': { artifacts: ArtifactEntry[]; diagrams: PlanDiagramEntry[] }
   'artifacts.read': { relativePath: string; absolutePath: string; content: string; truncated: boolean }

@@ -160,18 +160,24 @@ describe('V2 Host Domain Services (Panel, Requirement, Task, Delivery, HubRuntim
     ])
     expect(env.taskStore.syncedManifests.has(created1.requirement.id)).toBe(true)
 
-    // Clear description & priority via null and move to in_progress (status-only edit does not rewrite AGENTS.md).
+    // Clear priority via null and move to in_progress (status/priority-only edit does not rewrite AGENTS.md).
     const reqAgentsSyncBefore = env.agentsMd.requirementSyncCount
-    const updated1 = await env.services.requirements.updateRequirement({
+    const updated1Status = await env.services.requirements.updateRequirement({
       requirementId: created1.requirement.id,
-      description: null,
       priority: null,
       status: 'in_progress',
     })
-    expect(updated1.requirement.description).toBeUndefined()
-    expect(updated1.requirement.priority).toBeUndefined()
-    expect(updated1.requirement.status).toBe('in_progress')
+    expect(updated1Status.requirement.priority).toBeUndefined()
+    expect(updated1Status.requirement.status).toBe('in_progress')
     expect(env.agentsMd.requirementSyncCount).toBe(reqAgentsSyncBefore)
+
+    // Updating description DOES sync <reqDir>/AGENTS.md because it renders description (M-3).
+    const updated1 = await env.services.requirements.updateRequirement({
+      requirementId: created1.requirement.id,
+      description: null,
+    })
+    expect(updated1.requirement.description).toBeUndefined()
+    expect(env.agentsMd.requirementSyncCount).toBe(reqAgentsSyncBefore + 1)
 
     // Second in_progress requirement mounting the same main repo triggers repoCollision!
     const created2 = await env.services.requirements.createRequirement({
@@ -384,17 +390,37 @@ describe('V2 Host Domain Services (Panel, Requirement, Task, Delivery, HubRuntim
     expect(readySummary.readyTasks.map(t => t.id)).toEqual(['T-2', 'T-3'])
 
     // Batch Fan-Out dispatch on overlapping writeScopes ('src/api/routes' vs 'src/api'):
-    // produces non-blocking warning, creates distinct sessions, marks in_progress, and sends structured prompts!
+    // produces non-blocking structured warning, creates distinct sessions, marks in_progress, and sends structured prompts!
+    const eventsBeforeDispatch = env.events.length
     const fanOut = await env.services.tasks.dispatchTasks({
       requirementId: requirement.id,
       taskIds: ['T-2', 'T-3'],
       autoPrompt: true,
       customPromptPrefix: 'Wave 1 execution:',
     })
-    expect(fanOut.warnings.some(w => w.includes('T-2') && w.includes('T-3'))).toBe(true)
+    expect(
+      fanOut.warnings.some(
+        w => w.code === 'write-scope-batch-overlap' && w.message.includes('T-2') && w.message.includes('T-3'),
+      ),
+    ).toBe(true)
     expect(fanOut.dispatched).toHaveLength(2)
+    expect(fanOut.failed).toEqual([])
     expect(fanOut.dispatched[0]?.sessionId).not.toBe(fanOut.dispatched[1]?.sessionId)
     expect(fanOut.dispatched.every(d => d.prompted && d.record.source === 'task-dispatch')).toBe(true)
+
+    // S-2: session.changed published by dispatchTasks must NOT fabricate runtime.active = true.
+    const dispatchSessionEvents = env.events
+      .slice(eventsBeforeDispatch)
+      .filter((e): e is Extract<HubDomainEvent, { kind: 'session.changed' }> => e.kind === 'session.changed')
+    expect(dispatchSessionEvents.length).toBeGreaterThanOrEqual(2)
+    for (const ev of dispatchSessionEvents) {
+      expect(ev.runtime?.active).not.toBe(true)
+    }
+    const taskDispatchEvents = dispatchSessionEvents.filter(e => e.record.source === 'task-dispatch')
+    expect(taskDispatchEvents).toHaveLength(2)
+    for (const ev of taskDispatchEvents) {
+      expect(ev.runtime).toBeUndefined()
+    }
 
     expect(env.fakeDsh.promptRequests).toHaveLength(2)
     expect(env.fakeDsh.promptRequests[0]?.text).toContain('Wave 1 execution:')
@@ -544,7 +570,11 @@ describe('V2 Host Domain Services (Panel, Requirement, Task, Delivery, HubRuntim
     })
     expect(created.requirement.workspaceId).toBe(preexistingWs.id)
     expect(env.fakeDsh.registry.get(preexistingWs.id)?.title).toBe('My Existing Workspace')
-    expect(created.warnings.some(w => w.includes('already had an existing DSH workspace'))).toBe(true)
+    expect(
+      created.warnings.some(
+        w => w.code === 'workspace-reused-existing' && w.message.includes('already had an existing DSH workspace'),
+      ),
+    ).toBe(true)
 
     // Focus session starts in req.dirPath, attaches to project workspace, and never adopts stray unbound drafts.
     const focus1 = await env.services.requirements.createSession({
@@ -583,11 +613,17 @@ describe('V2 Host Domain Services (Panel, Requirement, Task, Delivery, HubRuntim
     expect(t1.priority).toBeUndefined()
     expect(t1.projectId).toBeUndefined()
 
-    // Canceling a task that still has dependents fails DAG validation with 400.
+    // M-2: Canceling a task that has existing dependents succeeds and downstream records it in canceledBlockers;
+    // adding a NEW dependency pointing to a canceled task is still rejected with 400.
+    const canceledRes = await env.services.tasks.upsertTasks({
+      requirementId: created.requirement.id,
+      items: [{ id: 'T-4', status: 'canceled' }],
+    })
+    expect(canceledRes.tasks.find(t => t.id === 'T-4')?.status).toBe('canceled')
     await expect(
       env.services.tasks.upsertTasks({
         requirementId: created.requirement.id,
-        items: [{ id: 'T-1', status: 'canceled' }],
+        items: [{ id: 'T-1', blockedBy: ['T-4'] }],
       }),
     ).rejects.toMatchObject({ code: 'bad-request', httpStatus: 400 })
 
@@ -633,5 +669,166 @@ describe('V2 Host Domain Services (Panel, Requirement, Task, Delivery, HubRuntim
     expect(deleted.deleted).toBe(true)
     expect(env.taskStore.evictedRequirementIds).toContain(created.requirement.id)
     expect(env.fakeDsh.registry.get(rebuilt.requirement.workspaceId)).toBeDefined()
+  })
+
+  it('enforces S-3 workflow transitions, S-5 dispatch failure isolation & concurrency lock, and M-3 referential cleanup', async () => {
+    const root = await makeTempDir()
+    const repoApi = join(root, 'api')
+    const wtApi = join(repoApi, '.dsh', 'gitworktree', 'feat-clean')
+    await mkdir(repoApi, { recursive: true })
+    await mkdir(wtApi, { recursive: true })
+
+    const env = setupRuntime({ enablePromptDispatch: true })
+    env.fakeDsh.setGitWorktreeService({
+      apiVersion: 1,
+      async inspectRepo() {
+        return { isGitRepo: true, currentBranch: 'main', branches: ['main'] }
+      },
+      async ensureWorktree(input) {
+        return { worktreePath: wtApi, branch: input.branch, reused: false }
+      },
+      async inspectWorktree() {
+        return { exists: true, uncommittedCount: 0, aheadCount: 0, branch: 'feat/clean' }
+      },
+      async removeWorktree() {
+        return { removed: true }
+      },
+    })
+
+    const { panel } = await env.services.panels.createPanel({
+      name: 'Safety Suite',
+      panelRoot: join(root, 'panel-safety'),
+      projects: [{ id: 'proj_api', name: 'api', path: repoApi }],
+    })
+
+    // S-3: invalid initial status rejected.
+    await expect(
+      env.services.requirements.createRequirement({
+        panelId: panel.id,
+        title: 'Bad Initial',
+        status: 'completed',
+        projectIds: [],
+      }),
+    ).rejects.toMatchObject({ code: 'bad-request', httpStatus: 400 })
+
+    const { requirement } = await env.services.requirements.createRequirement({
+      panelId: panel.id,
+      title: 'Workflow & Dispatch',
+      status: 'shaping',
+      projectIds: ['proj_api'],
+      enableWorktree: true,
+      branchName: 'feat/clean',
+    })
+
+    // S-3: shaping -> completed is illegal; shaping -> in_progress -> shaping (rollback) is legal.
+    await expect(
+      env.services.requirements.updateRequirement({
+        requirementId: requirement.id,
+        status: 'completed',
+      }),
+    ).rejects.toMatchObject({
+      code: 'requirement-invalid-transition',
+      httpStatus: 409,
+    })
+
+    await env.services.requirements.updateRequirement({ requirementId: requirement.id, status: 'in_progress' })
+    const rolledBack = await env.services.requirements.updateRequirement({
+      requirementId: requirement.id,
+      status: 'shaping',
+    })
+    expect(rolledBack.requirement.status).toBe('shaping')
+    await env.services.requirements.updateRequirement({ requirementId: requirement.id, status: 'in_progress' })
+
+    // Create 5 tasks: T-1, T-2, T-3 ready; T-4 blocked by T-1; T-5 ready for concurrency test.
+    await env.services.tasks.upsertTasks({
+      requirementId: requirement.id,
+      items: [
+        { title: 'Task 1', projectId: 'proj_api' },
+        { title: 'Task 2', projectId: 'proj_api' },
+        { title: 'Task 3', projectId: 'proj_api' },
+        { title: 'Task 4 Blocked', projectId: 'proj_api', blockedBy: ['T-1'] },
+        { title: 'Task 5 Race', projectId: 'proj_api' },
+      ],
+    })
+
+    // S-5: pre-flight rejects non-ready T-4, and partial promptSession failure on T-2 rolls T-2 back to pending
+    // while T-1 & T-3 succeed and tasks.changed fires only once.
+    const origPrompt = env.dsh.promptSession.bind(env.dsh)
+    let promptCall = 0
+    env.dsh.promptSession = async (req) => {
+      promptCall += 1
+      if (promptCall === 2) {
+        throw new Error('simulated transient prompt failure')
+      }
+      return origPrompt(req)
+    }
+
+    const eventsBefore = env.events.length
+    const batch = await env.services.tasks.dispatchTasks({
+      requirementId: requirement.id,
+      taskIds: ['T-1', 'T-2', 'T-3', 'T-4'],
+      autoPrompt: true,
+    })
+    env.dsh.promptSession = origPrompt
+
+    expect(batch.dispatched.map(d => d.taskId)).toEqual(['T-1', 'T-3'])
+    expect(batch.failed.map(f => [f.taskId, f.code])).toEqual([
+      ['T-4', 'task-not-ready'],
+      ['T-2', 'internal-error'],
+    ])
+
+    const tasksChangedCount = env.events
+      .slice(eventsBefore)
+      .filter(e => e.kind === 'tasks.changed').length
+    expect(tasksChangedCount).toBe(1)
+
+    const tasksAfter = (await env.services.tasks.listTasks({ requirementId: requirement.id })).tasks
+    const t2After = tasksAfter.find(t => t.id === 'T-2')!
+    expect(t2After.status).toBe('pending')
+    expect(t2After.ownerSessionId).toBeUndefined()
+    // Session created for T-2 remains recorded so user can inspect it, even though claim rolled back.
+    expect(t2After.sessionIds.length).toBe(1)
+
+    // S-5: dispatching already-claimed T-1 fails with task-already-claimed.
+    const reDispatch = await env.services.tasks.dispatchTasks({
+      requirementId: requirement.id,
+      taskIds: ['T-1'],
+      autoPrompt: true,
+    })
+    expect(reDispatch.dispatched).toEqual([])
+    expect(reDispatch.failed).toEqual([
+      expect.objectContaining({ taskId: 'T-1', code: 'task-already-claimed' }),
+    ])
+
+    // S-5: concurrent dispatch of the same task T-5 succeeds exactly once.
+    const [raceA, raceB] = await Promise.all([
+      env.services.tasks.dispatchTasks({ requirementId: requirement.id, taskIds: ['T-5'], autoPrompt: true }),
+      env.services.tasks.dispatchTasks({ requirementId: requirement.id, taskIds: ['T-5'], autoPrompt: true }),
+    ])
+    expect(raceA.dispatched.length + raceB.dispatched.length).toBe(1)
+    expect(raceA.failed.length + raceB.failed.length).toBe(1)
+
+    // M-3: deleteTask clears dangling taskId from bound sessions and publishes session.changed.
+    const t1SessionId = batch.dispatched.find(d => d.taskId === 'T-1')!.sessionId
+    expect(env.registry.getSnapshot().sessions[t1SessionId]?.taskId).toBe('T-1')
+    const eventsBeforeDel = env.events.length
+    await env.services.tasks.deleteTask({ requirementId: requirement.id, taskId: 'T-1' })
+    expect(env.registry.getSnapshot().sessions[t1SessionId]?.taskId).toBeUndefined()
+    expect(
+      env.events
+        .slice(eventsBeforeDel)
+        .some(e => e.kind === 'session.changed' && e.record.sessionId === t1SessionId),
+    ).toBe(true)
+
+    // M-3: removing a project with an active worktree emits worktree-removed-project-leftover warning
+    // and clears dangling projectId from both remaining tasks and bound sessions.
+    const removedProj = await env.services.requirements.updateRequirement({
+      requirementId: requirement.id,
+      removeProjectIds: ['proj_api'],
+    })
+    expect(removedProj.warnings.some(w => w.code === 'worktree-removed-project-leftover')).toBe(true)
+    expect(env.registry.getSnapshot().sessions[t1SessionId]?.projectId).toBeUndefined()
+    const tasksAfterProjRemove = (await env.services.tasks.listTasks({ requirementId: requirement.id })).tasks
+    expect(tasksAfterProjRemove.every(t => t.projectId === undefined)).toBe(true)
   })
 })

@@ -63,6 +63,13 @@ describe('v2 Schemastery RPC validation', () => {
         action: 'requirement.create',
         payload: {
           panelId: 'p-1',
+          title: 'Quick requirement without projectIds',
+        },
+      },
+      {
+        action: 'requirement.create',
+        payload: {
+          panelId: 'p-1',
           title: 'Alert Push',
           status: 'shaping',
           priority: 'high',
@@ -191,7 +198,7 @@ describe('v2 Schemastery RPC validation', () => {
     }
 
     // Verify acceptanceCriteria defaults `done` to false when omitted.
-    const reqCreate = validateRpcRequest(samples[6])
+    const reqCreate = validateRpcRequest(samples[7])
     if (reqCreate.action === 'requirement.create') {
       expect(reqCreate.payload.initialTasks?.[0]?.acceptanceCriteria).toEqual([
         { text: 'Typecheck passes', done: false },
@@ -212,12 +219,14 @@ describe('v2 Schemastery RPC validation', () => {
       { label: 'null on non-nullable optional field', input: { action: 'panel.update', payload: { panelId: 'p-1', name: null } } },
       { label: 'invalid requirement status', input: { action: 'requirement.update', payload: { requirementId: 'r-1', status: 'active' } } },
       { label: 'invalid priority enum', input: { action: 'requirement.update', payload: { requirementId: 'r-1', priority: 'critical' } } },
-      { label: 'missing projectIds array', input: { action: 'requirement.create', payload: { panelId: 'p-1', title: 'X' } } },
+      { label: 'non-array projectIds', input: { action: 'requirement.create', payload: { panelId: 'p-1', title: 'X', projectIds: 'proj-1' } } },
       { label: 'custom dirMode without dirName', input: { action: 'requirement.create', payload: { panelId: 'p-1', title: 'X', projectIds: [], dirMode: 'custom' } } },
       { label: 'existing dirMode without existingDirPath', input: { action: 'requirement.create', payload: { panelId: 'p-1', title: 'X', projectIds: [], dirMode: 'existing' } } },
       { label: 'empty task.upsert items', input: { action: 'task.upsert', payload: { requirementId: 'r-1', items: [] } } },
       { label: 'task.upsert create without title', input: { action: 'task.upsert', payload: { requirementId: 'r-1', items: [{ status: 'pending' }] } } },
       { label: 'negative expectedRevision', input: { action: 'task.upsert', payload: { requirementId: 'r-1', items: [{ id: 'T-1', expectedRevision: -1 }] } } },
+      { label: 'deprecated task.upsert in_review status', input: { action: 'task.upsert', payload: { requirementId: 'r-1', items: [{ id: 'T-1', status: 'in_review' }] } } },
+      { label: 'deprecated task.handoff in_review status', input: { action: 'task.handoff', payload: { requirementId: 'r-1', taskId: 'T-1', status: 'in_review', summary: 'x' } } },
       { label: 'invalid task.handoff status', input: { action: 'task.handoff', payload: { requirementId: 'r-1', taskId: 'T-1', status: 'pending', summary: 'x' } } },
       { label: 'empty task.dispatch taskIds', input: { action: 'task.dispatch', payload: { requirementId: 'r-1', taskIds: [], autoPrompt: false } } },
       { label: 'task.dispatch non-boolean autoPrompt', input: { action: 'task.dispatch', payload: { requirementId: 'r-1', taskIds: ['T-1'], autoPrompt: 'yes' } } },
@@ -240,6 +249,16 @@ describe('v2 Schemastery RPC validation', () => {
 
       const safe = safeValidateRpcRequest(input)
       expect(safe.ok, label).toBe(false)
+    }
+
+    // Verify U-6 details.field extraction for invalid payload field.
+    const fieldRes = safeValidateRpcRequest({
+      action: 'requirement.create',
+      payload: { panelId: 'p-1', title: '   ' },
+    })
+    expect(fieldRes.ok).toBe(false)
+    if (!fieldRes.ok) {
+      expect(fieldRes.details['field']).toBe('title')
     }
   })
 })

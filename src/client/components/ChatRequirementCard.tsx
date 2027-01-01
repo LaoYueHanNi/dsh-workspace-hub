@@ -7,7 +7,8 @@ import type {
   RequirementStatus,
   WorkTaskView,
 } from '../../shared/types.ts'
-import { hubApi, HubRpcError } from '../api.ts'
+import { hubApi } from '../api.ts'
+import { formatHubError } from '../format-feedback.ts'
 import { useHubT, type ExternalTranslateFn, type LocaleKey } from '../locales.ts'
 import { useHubStore, type HubClientStore } from '../store/hub-store.ts'
 import css from '../styles/chat-card.module.css'
@@ -195,14 +196,10 @@ export function ChatRequirementCard({
         ],
       })
     } catch (err) {
-      if (err instanceof HubRpcError) {
-        const errKey = `errors.${err.code}` as LocaleKey
-        setTaskError(tr(errKey))
-        if (err.code === 'task-revision-conflict') {
-          void store.loadRequirementTasks(requirement.id)
-        }
-      } else {
-        setTaskError(err instanceof Error ? err.message : String(err))
+      const formatted = formatHubError(err, tr)
+      setTaskError(formatted.message)
+      if (formatted.code === 'task-revision-conflict') {
+        void store.loadRequirementTasks(requirement.id)
       }
     } finally {
       setUpdatingCriterionKey(null)

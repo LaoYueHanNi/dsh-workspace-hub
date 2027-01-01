@@ -1,24 +1,15 @@
 import { useEffect, useState } from 'react'
 import { slugifyBranchName } from '../../shared/naming.ts'
 import type { WorktreeInspectItem } from '../../shared/types.ts'
-import { hubApi, HubRpcError } from '../api.ts'
+import { hubApi } from '../api.ts'
 import { Checkbox } from '../components/Checkbox.tsx'
-import type { LocaleKey, TranslateFn } from '../locales.ts'
+import { formatHubError, type FormattedHubError } from '../format-feedback.ts'
 import modalCss from '../styles/modals.module.css'
 import baseCss from '../styles/tokens-base.module.css'
 import type { WorktreeModalProps } from '../view-contracts.ts'
 
-function formatRpcError(err: unknown, t: TranslateFn): string {
-  if (err instanceof HubRpcError) {
-    const key = `errors.${err.code}` as LocaleKey
-    return `${t(key)} (${err.message})`
-  }
-  return err instanceof Error ? err.message : String(err)
-}
-
 /**
- * Enable or safely clean Git Worktree isolation mode for a requirement.
- * In clean mode, defaults to unregistering temporary managed focus workspaces while preserving session history.
+ * Enable or clean Git Worktree mode for a requirement.
  */
 export function WorktreeModal({
   mode,
@@ -27,7 +18,6 @@ export function WorktreeModal({
   t,
   onClose,
   onCompleted,
-  onNotify,
 }: WorktreeModalProps) {
   const [branchName, setBranchName] = useState(
     () => requirement.worktreeMode.defaultBranch ?? slugifyBranchName(requirement.title),
@@ -38,7 +28,7 @@ export function WorktreeModal({
   const [forceClean, setForceClean] = useState(false)
   const [loading, setLoading] = useState(true)
   const [submitting, setSubmitting] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<FormattedHubError | null>(null)
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
@@ -77,7 +67,7 @@ export function WorktreeModal({
       })
       .catch((err: unknown) => {
         if (!cancelled) {
-          setError(formatRpcError(err, t))
+          setError(formatHubError(err, t))
         }
       })
       .finally(() => {
@@ -109,13 +99,13 @@ export function WorktreeModal({
       }
       onClose()
     } catch (err: unknown) {
-      const msg = formatRpcError(err, t)
-      setError(msg)
-      onNotify('error', msg)
+      setError(formatHubError(err, t))
     } finally {
       setSubmitting(false)
     }
   }
+
+  const invalidField = error?.field
 
   const hasDirtyOrOp = items.some(
     i => (i.uncommittedCount ?? 0) > 0 || i.inProgressOp !== undefined || i.conflicted === true,
@@ -158,8 +148,8 @@ export function WorktreeModal({
           )}
 
           {error !== null && (
-            <div className={`${baseCss.banner} ${baseCss.bannerError}`}>
-              <span>{error}</span>
+            <div className={`${baseCss.banner} ${baseCss.bannerError}`} role="alert" title={error.detail}>
+              <span>{error.message}</span>
             </div>
           )}
 
@@ -167,7 +157,8 @@ export function WorktreeModal({
             <div className={modalCss.field}>
               <label className={modalCss.fieldLabel}>{t('worktree.branchLabel')}</label>
               <input
-                className={baseCss.input}
+                className={`${baseCss.input} ${invalidField === 'branchName' ? modalCss.fieldErrorInput : ''}`}
+                aria-invalid={invalidField === 'branchName'}
                 value={branchName}
                 onChange={e => setBranchName(e.target.value)}
                 placeholder={slugifyBranchName(requirement.title)}

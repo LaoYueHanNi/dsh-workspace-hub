@@ -2,6 +2,7 @@ import { readFile, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import type {
   GitWorktreeBridgeService,
+  HubWarning,
   ProductPanel,
   RegisteredProject,
   Requirement,
@@ -226,15 +227,17 @@ export class WorktreeBridge implements WorktreeBridgeLike {
     baseBranches?: Record<string, string>
   }): Promise<{
     projects: RequirementProjectRef[]
-    warnings: string[]
+    warnings: HubWarning[]
   }> {
     const svc = this.requireService()
     const branch = input.branchName.trim()
     if (branch === '') {
-      throw new HubDomainError('bad-request', 400, 'Worktree branch name must not be empty')
+      throw new HubDomainError('bad-request', 400, 'Worktree branch name must not be empty', {
+        field: 'branchName',
+      })
     }
 
-    const warnings: string[] = []
+    const warnings: HubWarning[] = []
     const nextProjects: RequirementProjectRef[] = []
     const newlyCreatedPaths: string[] = []
 
@@ -407,11 +410,11 @@ export class WorktreeBridge implements WorktreeBridgeLike {
   ): Promise<{
     projects: RequirementProjectRef[]
     removedPaths: string[]
-    warnings: string[]
+    warnings: HubWarning[]
   }> {
     const svc = this.requireService()
     const removedPaths: string[] = []
-    const warnings: string[] = []
+    const warnings: HubWarning[] = []
     const nextProjects: RequirementProjectRef[] = []
 
     for (const ref of req.projects) {
@@ -427,7 +430,11 @@ export class WorktreeBridge implements WorktreeBridgeLike {
       if (result.removed) {
         removedPaths.push(ref.worktree.path)
       } else {
-        warnings.push(`Worktree "${ref.worktree.path}" was already absent or could not be removed.`)
+        warnings.push({
+          code: 'worktree-already-absent',
+          params: { path: ref.worktree.path },
+          message: `Worktree "${ref.worktree.path}" was already absent or could not be removed.`,
+        })
       }
 
       nextProjects.push({

@@ -17,41 +17,54 @@ Status: implemented
 
 ## Decision
 
+> [!NOTE]
+> 本决策中的任务派发与认领设计已于 2027-01-01 由 [DR: 统一任务派发与认领闭环](../implemented/2027-01-01-unified-task-dispatch.md) 取代；任务 6 状态枚举设计已于 2027-01-01 由 [DR: 任务状态精简为四态并支持 blockedReason 与已有取消依赖宽容校验](../implemented/2027-01-01-work-task-status-simplification.md) 取代。
+
 Workspace Hub V2 采用彻底清零重写落地，直接启用 `version: 2` 存储与通信协议，不提供 V1 `store.json` 自动迁移与旧 RPC 兼容层：
 
-1. **四层领域模型与固定 5+1 需求状态机（`src/shared/types.ts`、`src/shared/dag.ts`）**：
-   - 领域层级确立为 `ProductPanel → Requirement → WorkTask DAG → ManagedSession`；
-   - 需求状态采用固定 5+1 语义状态（`triage` / `shaping` / `in_progress` / `in_review` / `completed` / `canceled`），面板级看板 `KanbanBoardView` 提供拖拽流转与 `in_progress` WIP 软上限预警（默认 `3`，`0` 关闭）；
-   - `WorkTask` 包含 `revision` CAS 乐观锁、`blockedBy` DFS 有向无环图强校验、`writeScopes` 前缀重叠碰撞软预警、`acceptanceCriteria` 与结构化 `handoff` 交付回执；活体流程图由 `WorkTask DAG` 实时生成，静态 Mermaid 作为架构与排期文档补充。
-2. **双层混合持久化与 `AGENTS.md` 受控区块瘦身（`src/host/storage/`、`src/host/agents-md.ts`）**：
+1. **四层领域模型与强约束 5+1 需求状态机（`src/shared/types.ts`、`src/shared/workflow.ts`、`src/shared/dag.ts`）**：
+   - 领域层级确立为 `ProductPanel → Requirement → WorkTask → ManagedSession`；
+   - 需求阶段采用强约束加宽松回退迁移表，由 `src/shared/workflow.ts` 在前后端共用并强制执行，并在 `RequirementService.updateRequirement` 中拦截非法跳转（返回 `requirement-invalid-transition` 及允许目标列表）：
+     - `triage` → `shaping`、`in_progress`、`canceled`
+     - `shaping` → `triage`、`in_progress`、`canceled`
+     - `in_progress` → `shaping`、`in_review`、`canceled`
+     - `in_review` → `in_progress`、`completed`、`canceled`
+     - `completed` → `in_progress`
+     - `canceled` → `triage`
+   - `requirement_create` 仅允许初始状态 `triage` / `shaping` / `in_progress`，且 `projectIds` 可选（允许待整理想法暂不绑定项目）；系统同时基于任务进度给出非自动执行的建议提示（如全部任务完成后建议进入验收）；
+   - 任务采用 4 态（`pending` / `in_progress` / `done` / `canceled`）加可选 `blockedReason`，具备 `revision` CAS 乐观锁、`blockedBy` DFS 环校验、`writeScopes` 重叠提示、`acceptanceCriteria` 与 `handoff` 完成说明。
+2. **双层混合持久化与防丢保护（`src/host/storage/`、`src/host/agents-md.ts`）**：
    - 全局注册表与索引按域分片存放于 `$DSH_HOME/workspace-hub/`（`registry.json`、`sessions.json`、`archives.json`），通过 `shard-store.ts` 实现串行 Promise 写锁、`.tmp` → `fsync` → `.bak` → `rename` 原子写与损坏回退；
-   - 需求清单与任务图存放于 `<reqDir>/.workspace-hub/`（`manifest.json` + `tasks.jsonl`），以 `tasks.jsonl` 为任务唯一真相源；需求目录不可访问时降级标黄而不阻塞全局列表加载；
-   - `AGENTS.md` 受控区块仅落盘稳定拓扑、挂载路径与工具指引，不写入高频易变状态或 `namingRule`。
-3. **隔离治理、跨需求碰撞预警与 Worktree Saga 补偿（`src/host/worktree-bridge.ts`、`src/host/services/delivery-service.ts`）**：
-   - 维持「需求级统一分支」为默认隔离模式，实时检测 `in_progress`/`in_review` 需求同时直挂同一主仓的 `RepoCollisionWarning`；
+   - 需求任务存放在 `<reqDir>/.workspace-hub/tasks.jsonl`（唯一存储），`<reqDir>/.workspace-hub/manifest.json` 仅作为导出副本供备份查阅，插件本身不读取 `manifest.json`；
+   - `TaskStore` 仅将 `ENOENT` 视为“没有任务”，任何其他读失败返回 `requirement-dir-unavailable`（409）且绝不写入空缓存或覆盖文件；写入前通过 `mtimeMs/size` 检查外部修改；读取遇到坏行时先备份为 `tasks.jsonl.corrupt-<timestamp>`；`syncManifest` 复用同一需求级写队列；
+   - `AGENTS.md` 受控区块仅写入稳定的面板/需求信息、项目挂载路径与工具指引，不写入易变状态或 `namingRule`。
+3. **隔离治理、跨需求冲突提醒与 Worktree Saga 补偿（`src/host/worktree-bridge.ts`、`src/host/services/delivery-service.ts`）**：
+   - 维持“需求级统一分支”为默认隔离模式，实时检测 `in_progress`/`in_review` 需求同时直接修改同一主目录的 `RepoCollisionWarning`；
    - `WorktreeBridge.enableForProjects` 按仓记录本次新建的 worktree 路径，任意仓库建树失败时逆序执行 `removeWorktree` Saga 回滚补偿；
-   - 清理工作树时支持通过 `deleteManagedFocusWorkspaces` 一并注销由 Hub 懒建的临时聚焦工作区（仅移除侧栏分组，保留全部会话日志）；
+   - 清理工作树时支持通过 `deleteManagedFocusWorkspaces` 一并注销由 Hub 创建的临时聚焦工作区（仅移除侧栏分组，保留全部会话日志）；
    - 保持与 `@laoyuehanni/dsh-session-tools`、`@laoyuehanni/dsh-git-worktree` 的零强依赖软联动契约，并自动为 linked worktree 注册 `<repo>/.git` 沙箱可写根。
-4. **半自动「人机共驾」多 Agent 编排闭环（`src/host/agent-tools.ts`、`src/host/prompt-hook.ts`）**：
-   - 提供 7 个 `host: 'independent'` Agent 工具：`panel_overview`、`requirement_create`、`requirement_update`、`requirement_session_bind`（支持显式 `null` 清空 `projectId` / `taskId`）、`task_upsert`、`task_ready`、`task_handoff`；
-   - `prompt-hook.ts` 为 `panel-discussion`、`coordinator`、`project-focus`、`derived` 全部 4 类角色通过 `ctx.systemPrompt.context`（`interpolate: false`）注入动态上下文契约与面板 `namingRule`；
-   - 需求驾驶舱支持对 Ready 任务单选「开空草稿 / 一键带指令启动」及多选「批量 Fan-Out（含 `writeScopes` 碰撞预检）」，不内置无人值守自动连锁触发。
-5. **Schemastery 强校验 RPC、SSE 实时同步与 DSH 0.4 全链路界面融合（`src/shared/rpc-schema.ts`、`src/host/routes.ts`、`src/host/event-bus.ts`、`src/host/commands.ts`、`src/client/`）**：
-   - `POST /api/workspace-hub/rpc` 覆盖 27 个强校验 RPC Action，全部由 `@deepseek-ai/schemastery` 运行时校验并返回结构化 `HubDomainError`；`GET /api/workspace-hub/events` 提供带单调 `rev`、心跳保活与环形缓冲断线恢复的 SSE 增量事件流；昂贵的健康与跨仓变更检查按选中需求惰性执行；
-   - 前端解耦为 React-free Observable Store（`src/client/store/hub-store.ts`）、四大核心视图（`KanbanBoardView`、`RequirementCockpit`、`TopologyView`、`PlanDiagramView`）、独立组件与 6 个弹窗（`PanelSettingsModal`、`CreateRequirementModal`、`TaskEditModal`、`FanOutModal`、`BindSessionModal`、`WorktreeModal`）；共享纯逻辑集中于 `src/shared/`；
-   - 全部以 Cordis 可选注入接入 DSH 0.4 原生扩展点：顶栏 `AttentionBar`（消费 `uiSession:sessionStatus`）、Chat 页 `ChatRequirementCard`（`conversation.session.panel.section`）、`sessionPanelActivities` 动态岛、跨仓 Git/变更就绪矩阵，以及 Host 端 `/hub` 与 `/task` 斜杠命令（`ctx.commands`），缺失可选服务时零报错平滑降级。
+4. **统一多 Agent 编排闭环（`src/host/agent-tools.ts`、`src/host/prompt-hook.ts`）**：
+   - 提供 9 个 `host: 'independent'` Agent 工具：`panel_overview`、`requirement_create`、`requirement_update`、`requirement_session_bind`、`task_upsert`、`task_ready`、`task_dispatch`、`task_claim`、`task_handoff`；
+   - 更新已有任务时 `task_upsert` 强制要求 `expectedRevision`，非负责会话调用 `task_handoff` 强制要求 `expectedRevision`；`panel_overview` 与 `task_upsert` 返回精简载荷，完整列表通过 `task_ready({ includeAll: true })` 获取；
+   - `prompt-hook.ts` 为 `panel-discussion`、`coordinator`、`project-focus`、`derived` 全部 4 类角色通过 `ctx.systemPrompt.context`（`interpolate: false`）注入动态上下文与面板 `namingRule`。
+5. **Schemastery 强校验 RPC、结构化警告、SSE 同步与两级导航界面（`src/shared/rpc-schema.ts`、`src/host/routes.ts`、`src/host/event-bus.ts`、`src/host/commands.ts`、`src/client/`）**：
+   - `POST /api/workspace-hub/rpc` 覆盖 27 个强校验 RPC Action，全部由 `@deepseek-ai/schemastery` 运行时校验并返回结构化 `HubDomainError`（含字段路径）与结构化 `HubWarning[]`（由前端按语言翻译）；
+   - `GET /api/workspace-hub/events` 提供带单调 `rev`、心跳保活与环形缓冲断线恢复的 SSE 增量事件流；客户端启动时先完成首次 `state.get` 获取 `rev` 再带 `sinceRev` 建立 SSE，避免启动竞态丢事件；
+   - 宿主绑定 `uiSession:sessionStatus` 时以宿主状态为唯一运行态来源，`runtime.active` 仅作为无宿主服务时的降级来源；
+   - 前端采用两级导航（顶栏仅保留面板级的“看板”和“仓库占用”；点击需求进入带面包屑与 5 个子页签的模块化 `RequirementCockpit`，原需求内拓扑并入依赖图），配以队列式通知（最多 3 条，支持 10 秒归档撤销按钮）和精简弹窗，缺失可选宿主服务时零报错降级。
 
 ## Alternatives considered
 
+- **需求阶段完全自由切换（不校验迁移表）** —— 虽最简单，但阶段会退化为无约束标签，看板数据失真且 Agent 改错阶段时无法收到合法目标反馈。
+- **严格照 SPEC 初版状态图（禁止 `triage→in_progress`、`shaping→triage`、`in_progress→shaping`）** —— 小需求跳过方案阶段或开发中回退重新整理方案是高频场景，过于死板会迫使用户多走无意义步骤；强约束加宽松回退在数据可信与日常顺手之间取得平衡。
 - **不引入 `WorkTask` 或仅做平铺 Checklist / 直接桥接 DSH `agent-team`** —— 仅做状态机或平铺 Checklist 无法解决跨会话上下文压缩后的依赖续传与 Markdown 计划漂移问题；DSH 原生 `agent-team` 绑定在单棵 root Session 树内，无法原生承载需求下多个独立会话与重启后的持久化任务图。
-- **支持每个面板自定义看板列与状态名** —— 自由配置会破坏 Agent 提示词主线、状态流转工具与 WIP 语义的一致性；固定 5+1 语义状态既覆盖全生命周期又保持人机心智零歧义。
-- **全部状态继续收口于 `$DSH_HOME`（分片 JSON / `node:sqlite` / DSH `storageDomain`）** —— `dsh-storage-domain` 会引入 `zod` 运行时依赖；纯收口于 `$DSH_HOME` 丧失需求目录自包含、便于备份与 Git 追踪任务图的优势；双层混合存储兼顾全局索引性能与需求目录可移植性。
-- **支持任务级独立 Worktree 或取消 `project-focus` 独立工作区** —— 任务级独立 Worktree 在多仓库联调场景下会急剧放大分支管理与跨仓合并复杂度；取消 `project-focus` 独立工作区则失去 DSH 0.4 物理目录级聚焦隔离。维持需求级统一分支 + 主仓碰撞预警 + 清理时注销临时聚焦工作区更为平衡。
-- **内置全自动无人值守 DAG 调度器（任务完成自动拉起下一波 Agent）** —— 跨多仓代码变更场景下容易因上游隐性误差引发连锁返工与失控 token 消耗；半自动「人机共驾」把波次决策权留给人或统筹会话更可控安全。
+- **保留独立的需求内四层拓扑视图** —— 与依赖图高度重叠，且导致顶栏同一页签随选中状态切换两种含义；将负责会话状态灯直接合入依赖图任务节点、顶栏只保留面板级“仓库占用”后信息架构更清晰。
+- **本轮把 `manifest.json` 做成双向可导入真相源** —— 会引入和 `registry.json` 的冲突合并问题；明确其为单向导出副本、以 `registry.json` 为路由索引、以 `tasks.jsonl` 为任务唯一存储边界最清晰。
+- **内置全自动无人值守 DAG 调度器（任务完成自动拉起下一波 Agent）** —— 跨多仓代码变更场景下容易因上游隐性误差引发连锁返工与失控 token 消耗；半自动模式把波次决策权留给人或统筹会话更可控安全。
 - **保留 V1 `store.json` 自动迁移与旧 RPC 兼容层** —— 项目尚处开发期、无历史用户包袱，清零重写可避免遗留数据结构长期拖累 V2 清晰度。
 
 ## Consequences
 
-- **代价**：不兼容 V1 `store.json` 与旧 RPC 协议；不提供自定义看板列、单需求内任务级独立 Worktree 分支以及无人值守 DAG 自动连锁调度；全局 `registry.json` 与需求目录 `<reqDir>/.workspace-hub/manifest.json` 存在双写，需约定以 `registry.json` 为路由索引、以 `tasks.jsonl` 为任务真相源。
-- **换来**：获得完整的多仓需求看板流动视野、可随目录备份/纳入 Git 的任务 DAG、零轮询 SSE 实时同步、Schemastery 边界强校验与结构化错误体系、Worktree Saga 回滚保护、Chat 页与动态岛全链路融合，以及面向插件市场与多 Agent 并行交付的可维护分层架构。
-- **主动放弃的能力**：主动放弃 V1 `store.json` 自动迁移、自定义看板列配置、任务级独立 Worktree 分支与全自动无人值守 DAG 调度。
+- **代价**：不兼容 V1 `store.json` 与旧 RPC 协议；RPC `warnings` 字段改为结构化 `HubWarning[]`；不提供自定义看板列、单需求内任务级独立 Worktree 分支以及无人值守 DAG 自动连锁调度；`manifest.json` 仅作导出副本不提供反向导入。
+- **换来**：获得防丢数据的任务存储保护、可信的需求阶段流转、统一的人机派发与认领闭环、准确的实时会话状态与无竞态 SSE 同步、全量中英文结构化错误与警告反馈，以及层次清晰的两级工作台交互。
+- **主动放弃的能力**：主动放弃 V1 `store.json` 自动迁移、自定义看板列配置、独立需求内拓扑模式、任务级独立 Worktree 分支与全自动无人值守 DAG 调度。

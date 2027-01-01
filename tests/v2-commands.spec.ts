@@ -196,7 +196,11 @@ function createCommandTestServices(): { services: HubRuntimeServices; tasks: Wor
         return {
           readyTasks: filtered.filter(v => v.ready),
           inProgressTasks: filtered.filter(v => v.status === 'in_progress'),
-          blockedTasks: filtered.filter(v => v.status === 'blocked' || (v.status === 'pending' && !v.ready)),
+          blockedTasks: filtered.filter(
+            v =>
+              (v.blockedReason !== undefined && v.blockedReason.trim() !== '')
+              || (v.status === 'pending' && !v.ready),
+          ),
           summary: computeTaskSummary(filtered),
         }
       },
@@ -221,11 +225,17 @@ function createCommandTestServices(): { services: HubRuntimeServices; tasks: Wor
         const views = computeTaskViews(tasks)
         return { tasks: views, summary: computeTaskSummary(views), warnings: [] }
       },
-      handoffTask: async (input: { taskId: string; status: 'done' | 'in_review' | 'blocked'; summary: string }) => {
+      handoffTask: async (input: { taskId: string; status: 'done' | 'blocked'; summary: string }) => {
         const beforeReady = new Set(computeTaskViews(tasks).filter(v => v.ready).map(v => v.id))
         const target = tasks.find(t => t.id === input.taskId)
         if (target === undefined) throw createHubError('not-found', `Task "${input.taskId}" not found`)
-        target.status = input.status
+        if (input.status === 'done') {
+          target.status = 'done'
+          delete target.blockedReason
+        } else {
+          target.status = 'in_progress'
+          target.blockedReason = input.summary
+        }
         target.revision += 1
         target.handoff = { summary: input.summary, updatedAt: 20 }
         const afterViews = computeTaskViews(tasks)
@@ -259,8 +269,8 @@ describe('V2 slash commands: /hub & /task', () => {
     const discRes = await handleHubCommand(createCommandInvocation('s_disc'), services)
     expect(discRes.kind).toBe('success')
     expect(discRes.text).toContain('Alpha Suite')
-    expect(discRes.text).toContain('WIP：2/2')
-    expect(discRes.text).toContain('跨需求主仓碰撞告警')
+    expect(discRes.text).toContain('同时开发：2/2')
+    expect(discRes.text).toContain('仓库冲突')
 
     // Unbound session gets friendly notice.
     const unboundRes = await handleHubCommand(createCommandInvocation('s_unknown'), services)
@@ -291,7 +301,7 @@ describe('V2 slash commands: /hub & /task', () => {
     )
     expect(doneRes.kind).toBe('success')
     expect(doneRes.text).toContain('已完成任务 T-1')
-    expect(doneRes.text).toContain('新解锁 1 个 Ready 任务')
+    expect(doneRes.text).toContain('新解锁 1 个可开始的任务')
     expect(doneRes.text).toContain('T-2')
 
     // Invalid subcommand & missing arguments return kind: 'error'.

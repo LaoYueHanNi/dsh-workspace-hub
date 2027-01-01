@@ -1,7 +1,9 @@
 import { mkdir } from 'node:fs/promises'
+import { join } from 'node:path'
 import type {
   CreatePanelInput,
   HubRpcResultMap,
+  HubWarning,
   ManagedSessionRecord,
   UpdatePanelInput,
 } from '../../shared/types.ts'
@@ -26,14 +28,14 @@ export class PanelService implements PanelServiceLike {
   constructor(private readonly deps: PanelServiceDeps) {}
 
   async createPanel(input: CreatePanelInput): Promise<HubRpcResultMap['panel.create']> {
-    const warnings: string[] = []
+    const warnings: HubWarning[] = []
     const name = input.name.trim()
     if (name === '') {
-      throw new HubDomainError('bad-request', 400, 'Panel name must not be empty')
+      throw new HubDomainError('bad-request', 400, 'Panel name must not be empty', { field: 'name' })
     }
     const rootDir = normalizePath(input.panelRoot)
     if (rootDir === '') {
-      throw new HubDomainError('bad-request', 400, 'panelRoot must not be empty')
+      throw new HubDomainError('bad-request', 400, 'panelRoot must not be empty', { field: 'panelRoot' })
     }
     await mkdir(rootDir, { recursive: true })
 
@@ -46,11 +48,13 @@ export class PanelService implements PanelServiceLike {
       ...(input.wipLimit !== undefined ? { wipLimit: input.wipLimit } : {}),
     })
 
-    const agentsRes = await this.deps.agentsMd.syncPanelAgentsMd(panel, (w) => {
-      warnings.push(w)
-    })
-    if (agentsRes.status === 'skipped-malformed-markers' && !warnings.includes(agentsRes.warning)) {
-      warnings.push(agentsRes.warning)
+    const agentsRes = await this.deps.agentsMd.syncPanelAgentsMd(panel)
+    if (agentsRes.status === 'skipped-malformed-markers') {
+      warnings.push({
+        code: 'agents-md-malformed-markers',
+        params: { path: join(panel.panelRoot, 'AGENTS.md') },
+        message: agentsRes.warning,
+      })
     }
 
     this.deps.eventBus.publish({ kind: 'panel.changed', panel })
@@ -58,7 +62,7 @@ export class PanelService implements PanelServiceLike {
   }
 
   async updatePanel(input: UpdatePanelInput): Promise<HubRpcResultMap['panel.update']> {
-    const warnings: string[] = []
+    const warnings: HubWarning[] = []
     const existing = this.deps.registry.getSnapshot().panels.find(p => p.id === input.panelId)
     if (existing === undefined) {
       throw new HubDomainError('not-found', 404, `Panel "${input.panelId}" not found`, {
@@ -70,7 +74,7 @@ export class PanelService implements PanelServiceLike {
     if (input.panelRoot !== undefined) {
       normalizedRoot = normalizePath(input.panelRoot)
       if (normalizedRoot === '') {
-        throw new HubDomainError('bad-request', 400, 'panelRoot must not be empty')
+        throw new HubDomainError('bad-request', 400, 'panelRoot must not be empty', { field: 'panelRoot' })
       }
       await mkdir(normalizedRoot, { recursive: true })
     }
@@ -79,7 +83,7 @@ export class PanelService implements PanelServiceLike {
     if (input.name !== undefined) {
       trimmedName = input.name.trim()
       if (trimmedName === '') {
-        throw new HubDomainError('bad-request', 400, 'Panel name must not be empty')
+        throw new HubDomainError('bad-request', 400, 'Panel name must not be empty', { field: 'name' })
       }
     }
 
@@ -94,11 +98,13 @@ export class PanelService implements PanelServiceLike {
 
     // Only sync panelRoot/AGENTS.md when stable topology changes (never for namingRule / wipLimit).
     if (trimmedName !== undefined || normalizedRoot !== undefined || input.projects !== undefined) {
-      const agentsRes = await this.deps.agentsMd.syncPanelAgentsMd(panel, (w) => {
-        warnings.push(w)
-      })
-      if (agentsRes.status === 'skipped-malformed-markers' && !warnings.includes(agentsRes.warning)) {
-        warnings.push(agentsRes.warning)
+      const agentsRes = await this.deps.agentsMd.syncPanelAgentsMd(panel)
+      if (agentsRes.status === 'skipped-malformed-markers') {
+        warnings.push({
+          code: 'agents-md-malformed-markers',
+          params: { path: join(panel.panelRoot, 'AGENTS.md') },
+          message: agentsRes.warning,
+        })
       }
     }
 

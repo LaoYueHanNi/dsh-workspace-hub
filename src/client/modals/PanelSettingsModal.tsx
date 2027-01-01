@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react'
 import { pathBasename, pathCompareKey } from '../../shared/naming.ts'
 import type { HostDirectoryItem, RegisteredProjectInput } from '../../shared/types.ts'
-import { hubApi, HubRpcError } from '../api.ts'
+import { hubApi } from '../api.ts'
 import { Checkbox } from '../components/Checkbox.tsx'
-import type { LocaleKey, TranslateFn } from '../locales.ts'
+import { formatHubError, type FormattedHubError } from '../format-feedback.ts'
 import modalCss from '../styles/modals.module.css'
 import baseCss from '../styles/tokens-base.module.css'
 import type { PanelSettingsModalProps } from '../view-contracts.ts'
@@ -15,14 +15,6 @@ interface ProjectDraft {
   path: string
   tagsText: string
   note: string
-}
-
-function formatRpcError(err: unknown, t: TranslateFn): string {
-  if (err instanceof HubRpcError) {
-    const key = `errors.${err.code}` as LocaleKey
-    return `${t(key)} (${err.message})`
-  }
-  return err instanceof Error ? err.message : String(err)
 }
 
 function parseTags(raw: string): string[] | undefined {
@@ -45,7 +37,6 @@ export function PanelSettingsModal({
   onClose,
   onSaved,
   onDeleted,
-  onNotify,
 }: PanelSettingsModalProps) {
   const [name, setName] = useState(panel?.name ?? '')
   const [panelRoot, setPanelRoot] = useState(panel?.panelRoot ?? '')
@@ -70,7 +61,7 @@ export function PanelSettingsModal({
   const [confirmingDelete, setConfirmingDelete] = useState(false)
   const [deleteCounts, setDeleteCounts] = useState<{ reqCount: number; sessCount: number } | null>(null)
   const [submitting, setSubmitting] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<FormattedHubError | null>(null)
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
@@ -131,7 +122,7 @@ export function PanelSettingsModal({
       setHostDirs(dirs)
       setSelectedImportPaths(new Set())
     } catch (err: unknown) {
-      setError(formatRpcError(err, t))
+      setError(formatHubError(err, t))
     } finally {
       setLoadingHostDirs(false)
     }
@@ -181,9 +172,7 @@ export function PanelSettingsModal({
       onDeleted?.(panel.id)
       onClose()
     } catch (err: unknown) {
-      const msg = formatRpcError(err, t)
-      setError(msg)
-      onNotify('error', msg)
+      setError(formatHubError(err, t))
     } finally {
       setSubmitting(false)
     }
@@ -194,8 +183,16 @@ export function PanelSettingsModal({
     const trimmedRoot = panelRoot.trim()
     const parsedWip = Number.parseInt(wipLimitStr.trim() === '' ? '0' : wipLimitStr.trim(), 10)
 
-    if (trimmedName === '' || trimmedRoot === '' || !Number.isFinite(parsedWip) || parsedWip < 0) {
-      setError(t('errors.bad-request'))
+    if (trimmedName === '') {
+      setError({ message: t('errors.bad-request'), field: 'name' })
+      return
+    }
+    if (trimmedRoot === '') {
+      setError({ message: t('errors.bad-request'), field: 'panelRoot' })
+      return
+    }
+    if (!Number.isFinite(parsedWip) || parsedWip < 0) {
+      setError({ message: t('errors.bad-request'), field: 'wipLimit' })
       return
     }
 
@@ -205,7 +202,7 @@ export function PanelSettingsModal({
       const pPath = draft.path.trim()
       if (pName === '' && pPath === '') continue
       if (pName === '' || pPath === '') {
-        setError(t('errors.bad-request'))
+        setError({ message: t('errors.bad-request'), field: 'projects' })
         return
       }
       const tags = parseTags(draft.tagsText)
@@ -241,13 +238,13 @@ export function PanelSettingsModal({
       onSaved(res.panel, res.warnings)
       onClose()
     } catch (err: unknown) {
-      const msg = formatRpcError(err, t)
-      setError(msg)
-      onNotify('error', msg)
+      setError(formatHubError(err, t))
     } finally {
       setSubmitting(false)
     }
   }
+
+  const invalidField = error?.field
 
   const existingPathKeys = new Set(projects.map(p => pathCompareKey(p.path)).filter(k => k !== ''))
 
@@ -282,8 +279,8 @@ export function PanelSettingsModal({
 
         <div className={modalCss.body}>
           {error !== null && (
-            <div className={`${baseCss.banner} ${baseCss.bannerError}`}>
-              <span>{error}</span>
+            <div className={`${baseCss.banner} ${baseCss.bannerError}`} role="alert" title={error.detail}>
+              <span>{error.message}</span>
             </div>
           )}
 
@@ -291,7 +288,8 @@ export function PanelSettingsModal({
             <div className={modalCss.field}>
               <label className={modalCss.fieldLabel}>{t('panel.name')}</label>
               <input
-                className={baseCss.input}
+                className={`${baseCss.input} ${invalidField === 'name' ? modalCss.fieldErrorInput : ''}`}
+                aria-invalid={invalidField === 'name'}
                 value={name}
                 onChange={e => setName(e.target.value)}
                 placeholder={t('panel.namePlaceholder')}
@@ -305,7 +303,8 @@ export function PanelSettingsModal({
                 type="number"
                 min={0}
                 step={1}
-                className={baseCss.input}
+                className={`${baseCss.input} ${invalidField === 'wipLimit' ? modalCss.fieldErrorInput : ''}`}
+                aria-invalid={invalidField === 'wipLimit'}
                 value={wipLimitStr}
                 onChange={e => setWipLimitStr(e.target.value)}
               />
@@ -317,7 +316,8 @@ export function PanelSettingsModal({
             <label className={modalCss.fieldLabel}>{t('panel.root')}</label>
             <div className={modalCss.inlineRow}>
               <input
-                className={baseCss.input}
+                className={`${baseCss.input} ${invalidField === 'panelRoot' ? modalCss.fieldErrorInput : ''}`}
+                aria-invalid={invalidField === 'panelRoot'}
                 value={panelRoot}
                 onChange={e => setPanelRoot(e.target.value)}
                 placeholder={t('panel.rootPlaceholder')}

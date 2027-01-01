@@ -10,9 +10,10 @@ import type {
   PriorityLevel,
   RequirementStatus,
 } from '../../shared/types.ts'
-import { hubApi, HubRpcError } from '../api.ts'
+import { hubApi } from '../api.ts'
 import { Checkbox } from '../components/Checkbox.tsx'
-import type { LocaleKey, TranslateFn } from '../locales.ts'
+import { formatHubError, type FormattedHubError } from '../format-feedback.ts'
+import type { LocaleKey } from '../locales.ts'
 import modalCss from '../styles/modals.module.css'
 import baseCss from '../styles/tokens-base.module.css'
 import type { CreateRequirementModalProps } from '../view-contracts.ts'
@@ -23,14 +24,6 @@ type InitialReqStatus = Extract<RequirementStatus, 'triage' | 'shaping' | 'in_pr
 const INITIAL_STATUSES: readonly InitialReqStatus[] = ['triage', 'shaping', 'in_progress']
 const PRIORITIES: readonly PriorityLevel[] = ['urgent', 'high', 'medium', 'low']
 
-function formatRpcError(err: unknown, t: TranslateFn): string {
-  if (err instanceof HubRpcError) {
-    const key = `errors.${err.code}` as LocaleKey
-    return `${t(key)} (${err.message})`
-  }
-  return err instanceof Error ? err.message : String(err)
-}
-
 function joinRootAndSegment(root: string, segment: string): string {
   const norm = normalizePath(root)
   if (norm === '') return segment
@@ -38,8 +31,9 @@ function joinRootAndSegment(root: string, segment: string): string {
 }
 
 /**
- * Create a new Requirement under a ProductPanel with live directory preview,
- * sub-project attachment, optional initial task lines, and optional Worktree initialization.
+ * Create a new Requirement under a ProductPanel (U-6):
+ * keeps primary form lightweight (title, folder, projects) and folds optional details into "More options".
+ * Errors stay inside the modal with field-level highlighting (no duplicate global banners).
  */
 export function CreateRequirementModal({
   panel,
@@ -48,26 +42,28 @@ export function CreateRequirementModal({
   pickDirectory,
   onClose,
   onCreated,
-  onNotify,
 }: CreateRequirementModalProps) {
   const [title, setTitle] = useState('')
-  const [description, setDescription] = useState('')
-  const [status, setStatus] = useState<InitialReqStatus>('shaping')
-  const [priority, setPriority] = useState<PriorityLevel | ''>('')
-  const [tagsText, setTagsText] = useState('')
   const [dirMode, setDirMode] = useState<DirMode>('auto')
   const [customDirName, setCustomDirName] = useState('')
   const [existingDirPath, setExistingDirPath] = useState('')
   const [selectedProjectIds, setSelectedProjectIds] = useState<ReadonlySet<string>>(
     () => new Set(panel.projects.map(p => p.id)),
   )
+
+  // Collapsible "More options" fields
+  const [showMore, setShowMore] = useState(false)
+  const [description, setDescription] = useState('')
+  const [status, setStatus] = useState<InitialReqStatus>('shaping')
+  const [priority, setPriority] = useState<PriorityLevel | ''>('')
+  const [tagsText, setTagsText] = useState('')
   const [initialTasksText, setInitialTasksText] = useState('')
   const [enableWorktree, setEnableWorktree] = useState(false)
   const [branchName, setBranchName] = useState('')
   const [branchManuallyEdited, setBranchManuallyEdited] = useState(false)
 
   const [submitting, setSubmitting] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<FormattedHubError | null>(null)
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
@@ -107,15 +103,15 @@ export function CreateRequirementModal({
   const handleSubmit = async (): Promise<void> => {
     const trimmedTitle = title.trim()
     if (trimmedTitle === '') {
-      setError(t('errors.bad-request'))
+      setError({ message: t('errors.bad-request'), field: 'title' })
       return
     }
     if (dirMode === 'custom' && customDirName.trim() === '') {
-      setError(t('errors.bad-request'))
+      setError({ message: t('errors.bad-request'), field: 'dirName' })
       return
     }
     if (dirMode === 'existing' && existingDirPath.trim() === '') {
-      setError(t('errors.bad-request'))
+      setError({ message: t('errors.bad-request'), field: 'existingDirPath' })
       return
     }
     const effectiveBranch = branchName.trim() !== '' ? branchName.trim() : slugifyBranchName(trimmedTitle)
@@ -155,13 +151,20 @@ export function CreateRequirementModal({
       onCreated(res.requirement, res.warnings)
       onClose()
     } catch (err: unknown) {
-      const msg = formatRpcError(err, t)
-      setError(msg)
-      onNotify('error', msg)
+      const formatted = formatHubError(err, t)
+      setError(formatted)
+      if (
+        formatted.field !== undefined
+        && ['description', 'status', 'priority', 'tags', 'branchName', 'initialTasks'].includes(formatted.field)
+      ) {
+        setShowMore(true)
+      }
     } finally {
       setSubmitting(false)
     }
   }
+
+  const invalidField = error?.field
 
   return (
     <div
@@ -192,74 +195,24 @@ export function CreateRequirementModal({
 
         <div className={modalCss.body}>
           {error !== null && (
-            <div className={`${baseCss.banner} ${baseCss.bannerError}`}>
-              <span>{error}</span>
+            <div className={`${baseCss.banner} ${baseCss.bannerError}`} role="alert" title={error.detail}>
+              <span>{error.message}</span>
             </div>
           )}
 
           <div className={modalCss.field}>
             <label className={modalCss.fieldLabel}>{t('req.title')}</label>
             <input
-              className={baseCss.input}
+              className={`${baseCss.input} ${invalidField === 'title' ? modalCss.fieldErrorInput : ''}`}
+              aria-invalid={invalidField === 'title'}
               value={title}
-              onChange={e => setTitle(e.target.value)}
+              onChange={(e) => {
+                setTitle(e.target.value)
+                if (invalidField === 'title') setError(null)
+              }}
               placeholder={t('req.titlePlaceholder')}
               autoFocus
             />
-          </div>
-
-          <div className={modalCss.field}>
-            <label className={modalCss.fieldLabel}>{t('req.description')}</label>
-            <textarea
-              className={baseCss.textarea}
-              rows={2}
-              value={description}
-              onChange={e => setDescription(e.target.value)}
-              placeholder={t('req.descriptionPlaceholder')}
-            />
-          </div>
-
-          <div className={modalCss.gridThree}>
-            <div className={modalCss.field}>
-              <label className={modalCss.fieldLabel}>{t('req.status')}</label>
-              <select
-                className={baseCss.select}
-                value={status}
-                onChange={e => setStatus(e.target.value as InitialReqStatus)}
-              >
-                {INITIAL_STATUSES.map(st => (
-                  <option key={st} value={st}>
-                    {t(`req.status.${st}` as LocaleKey)}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className={modalCss.field}>
-              <label className={modalCss.fieldLabel}>{t('req.priority')}</label>
-              <select
-                className={baseCss.select}
-                value={priority}
-                onChange={e => setPriority(e.target.value as PriorityLevel | '')}
-              >
-                <option value="">{t('common.none')}</option>
-                {PRIORITIES.map(p => (
-                  <option key={p} value={p}>
-                    {t(`req.priority.${p}` as LocaleKey)}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className={modalCss.field}>
-              <label className={modalCss.fieldLabel}>{t('req.tags')}</label>
-              <input
-                className={baseCss.input}
-                value={tagsText}
-                onChange={e => setTagsText(e.target.value)}
-                placeholder={t('req.tagsPlaceholder')}
-              />
-            </div>
           </div>
 
           <div className={modalCss.field}>
@@ -283,7 +236,8 @@ export function CreateRequirementModal({
 
             {dirMode === 'custom' && (
               <input
-                className={baseCss.input}
+                className={`${baseCss.input} ${invalidField === 'dirName' ? modalCss.fieldErrorInput : ''}`}
+                aria-invalid={invalidField === 'dirName'}
                 value={customDirName}
                 onChange={e => setCustomDirName(e.target.value)}
                 placeholder={t('req.dirNamePlaceholder')}
@@ -293,7 +247,8 @@ export function CreateRequirementModal({
             {dirMode === 'existing' && (
               <div className={modalCss.inlineRow}>
                 <input
-                  className={baseCss.input}
+                  className={`${baseCss.input} ${invalidField === 'existingDirPath' ? modalCss.fieldErrorInput : ''}`}
+                  aria-invalid={invalidField === 'existingDirPath'}
                   value={existingDirPath}
                   onChange={e => setExistingDirPath(e.target.value)}
                   placeholder={t('req.existingDirPlaceholder')}
@@ -345,51 +300,119 @@ export function CreateRequirementModal({
             )}
           </div>
 
-          <div className={modalCss.field}>
-            <label className={modalCss.fieldLabel}>{t('req.initialTasks')}</label>
-            <textarea
-              className={baseCss.textarea}
-              rows={3}
-              value={initialTasksText}
-              onChange={e => setInitialTasksText(e.target.value)}
-              placeholder={t('req.initialTasksPlaceholder')}
-            />
-            <p className={modalCss.fieldHint}>{t('req.initialTasksHint')}</p>
-          </div>
+          <button
+            type="button"
+            className={modalCss.collapsibleTrigger}
+            aria-expanded={showMore}
+            onClick={() => setShowMore(prev => !prev)}
+          >
+            <span>{showMore ? '▾' : '▸'}</span>
+            <span>{t('common.moreOptions')}</span>
+          </button>
 
-          <div className={modalCss.field}>
-            <label
-              className={`${baseCss.checkRow} ${!gitWorktreeAvailable ? modalCss.checkDisabled : ''}`}
-              title={!gitWorktreeAvailable ? t('worktree.unavailableTip') : undefined}
-            >
-              <Checkbox
-                checked={gitWorktreeAvailable && enableWorktree}
-                disabled={!gitWorktreeAvailable}
-                onChange={setEnableWorktree}
-              />
-              <div className={modalCss.checkTextCol}>
-                <span className={modalCss.checkTitle}>{t('req.enableWorktreeOnCreate')}</span>
-                {!gitWorktreeAvailable && (
-                  <span className={modalCss.fieldHint}>{t('worktree.unavailableTip')}</span>
-                )}
-              </div>
-            </label>
-
-            {gitWorktreeAvailable && enableWorktree && (
+          {showMore && (
+            <div className={modalCss.collapsibleBody}>
               <div className={modalCss.field}>
-                <label className={modalCss.fieldLabel}>{t('worktree.branchLabel')}</label>
-                <input
-                  className={baseCss.input}
-                  value={branchName}
-                  onChange={(e) => {
-                    setBranchManuallyEdited(true)
-                    setBranchName(e.target.value)
-                  }}
-                  placeholder={slugifyBranchName(title || 'requirement')}
+                <label className={modalCss.fieldLabel}>{t('req.description')}</label>
+                <textarea
+                  className={baseCss.textarea}
+                  rows={2}
+                  value={description}
+                  onChange={e => setDescription(e.target.value)}
+                  placeholder={t('req.descriptionPlaceholder')}
                 />
               </div>
-            )}
-          </div>
+
+              <div className={modalCss.gridThree}>
+                <div className={modalCss.field}>
+                  <label className={modalCss.fieldLabel}>{t('req.status')}</label>
+                  <select
+                    className={`${baseCss.select} ${invalidField === 'status' ? modalCss.fieldErrorInput : ''}`}
+                    value={status}
+                    onChange={e => setStatus(e.target.value as InitialReqStatus)}
+                  >
+                    {INITIAL_STATUSES.map(st => (
+                      <option key={st} value={st}>
+                        {t(`req.status.${st}` as LocaleKey)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className={modalCss.field}>
+                  <label className={modalCss.fieldLabel}>{t('req.priority')}</label>
+                  <select
+                    className={baseCss.select}
+                    value={priority}
+                    onChange={e => setPriority(e.target.value as PriorityLevel | '')}
+                  >
+                    <option value="">{t('common.none')}</option>
+                    {PRIORITIES.map(p => (
+                      <option key={p} value={p}>
+                        {t(`req.priority.${p}` as LocaleKey)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className={modalCss.field}>
+                  <label className={modalCss.fieldLabel}>{t('req.tags')}</label>
+                  <input
+                    className={baseCss.input}
+                    value={tagsText}
+                    onChange={e => setTagsText(e.target.value)}
+                    placeholder={t('req.tagsPlaceholder')}
+                  />
+                </div>
+              </div>
+
+              <div className={modalCss.field}>
+                <label className={modalCss.fieldLabel}>{t('req.initialTasks')}</label>
+                <textarea
+                  className={baseCss.textarea}
+                  rows={3}
+                  value={initialTasksText}
+                  onChange={e => setInitialTasksText(e.target.value)}
+                  placeholder={t('req.initialTasksPlaceholder')}
+                />
+                <p className={modalCss.fieldHint}>{t('req.initialTasksHint')}</p>
+              </div>
+
+              <div className={modalCss.field}>
+                <label
+                  className={`${baseCss.checkRow} ${!gitWorktreeAvailable ? modalCss.checkDisabled : ''}`}
+                  title={!gitWorktreeAvailable ? t('worktree.unavailableTip') : undefined}
+                >
+                  <Checkbox
+                    checked={gitWorktreeAvailable && enableWorktree}
+                    disabled={!gitWorktreeAvailable}
+                    onChange={setEnableWorktree}
+                  />
+                  <div className={modalCss.checkTextCol}>
+                    <span className={modalCss.checkTitle}>{t('req.enableWorktreeOnCreate')}</span>
+                    {!gitWorktreeAvailable && (
+                      <span className={modalCss.fieldHint}>{t('worktree.unavailableTip')}</span>
+                    )}
+                  </div>
+                </label>
+
+                {gitWorktreeAvailable && enableWorktree && (
+                  <div className={modalCss.field}>
+                    <label className={modalCss.fieldLabel}>{t('worktree.branchLabel')}</label>
+                    <input
+                      className={`${baseCss.input} ${invalidField === 'branchName' ? modalCss.fieldErrorInput : ''}`}
+                      value={branchName}
+                      onChange={(e) => {
+                        setBranchManuallyEdited(true)
+                        setBranchName(e.target.value)
+                      }}
+                      placeholder={slugifyBranchName(title || 'requirement')}
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
 
         <div className={modalCss.footer}>

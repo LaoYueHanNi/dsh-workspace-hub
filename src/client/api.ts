@@ -14,6 +14,7 @@ import {
   type HubRpcResponse,
   type HubRpcResultMap,
   type HubStateSnapshot,
+  type HubWarning,
   type ManagedSessionRecord,
   type PlanDiagramEntry,
   type ProductPanel,
@@ -21,6 +22,7 @@ import {
   type RequirementDeliverySummary,
   type RequirementHealthReport,
   type RequirementTaskSummary,
+  type TaskDispatchFailure,
   type TaskDispatchInput,
   type TaskDispatchItemResult,
   type TaskHandoffInput,
@@ -350,10 +352,10 @@ export function buildSessionFileAddress(sessionId: string, absPath: string): str
 export const hubApi = {
   getState: (): Promise<HubStateSnapshot> => callHubRpc('state.get'),
 
-  createPanel: (payload: CreatePanelInput): Promise<{ panel: ProductPanel; warnings: string[] }> =>
+  createPanel: (payload: CreatePanelInput): Promise<{ panel: ProductPanel; warnings: HubWarning[] }> =>
     callHubRpc('panel.create', payload),
 
-  updatePanel: (payload: UpdatePanelInput): Promise<{ panel: ProductPanel; warnings: string[] }> =>
+  updatePanel: (payload: UpdatePanelInput): Promise<{ panel: ProductPanel; warnings: HubWarning[] }> =>
     callHubRpc('panel.update', payload),
 
   deletePanel: (panelId: string): Promise<{ deletedRequirementIds: string[]; unboundSessionIds: string[] }> =>
@@ -367,12 +369,12 @@ export const hubApi = {
 
   createRequirement: (
     payload: CreateRequirementInput,
-  ): Promise<{ requirement: Requirement; tasks: WorkTaskView[]; warnings: string[] }> =>
+  ): Promise<{ requirement: Requirement; tasks: WorkTaskView[]; warnings: HubWarning[] }> =>
     callHubRpc('requirement.create', payload),
 
   updateRequirement: (
     payload: UpdateRequirementInput,
-  ): Promise<{ requirement: Requirement; warnings: string[] }> =>
+  ): Promise<{ requirement: Requirement; warnings: HubWarning[] }> =>
     callHubRpc('requirement.update', payload),
 
   deleteRequirement: (
@@ -382,7 +384,7 @@ export const hubApi = {
 
   rebuildRequirementWorkspace: (
     requirementId: string,
-  ): Promise<{ requirement: Requirement; warnings: string[] }> =>
+  ): Promise<{ requirement: Requirement; warnings: HubWarning[] }> =>
     callHubRpc('requirement.rebuildWorkspace', { requirementId }),
 
   inspectRequirementHealth: (requirementId: string): Promise<RequirementHealthReport> =>
@@ -401,7 +403,7 @@ export const hubApi = {
   upsertTasks: (payload: {
     requirementId: string
     items: UpsertWorkTaskItem[]
-  }): Promise<{ tasks: WorkTaskView[]; summary: RequirementTaskSummary; warnings: string[] }> =>
+  }): Promise<{ tasks: WorkTaskView[]; summary: RequirementTaskSummary; warnings: HubWarning[] }> =>
     callHubRpc('task.upsert', payload),
 
   deleteTask: (
@@ -417,8 +419,11 @@ export const hubApi = {
 
   dispatchTasks: (
     payload: TaskDispatchInput,
-  ): Promise<{ dispatched: TaskDispatchItemResult[]; warnings: string[] }> =>
-    callHubRpc('task.dispatch', payload),
+  ): Promise<{
+    dispatched: TaskDispatchItemResult[]
+    failed: TaskDispatchFailure[]
+    warnings: HubWarning[]
+  }> => callHubRpc('task.dispatch', payload),
 
   createRequirementSession: (payload: {
     requirementId: string
@@ -464,7 +469,7 @@ export const hubApi = {
     requirementId: string
     branchName: string
     baseBranches?: Record<string, string>
-  }): Promise<{ requirement: Requirement; warnings: string[] }> =>
+  }): Promise<{ requirement: Requirement; warnings: HubWarning[] }> =>
     callHubRpc('worktree.enable', payload),
 
   cleanWorktrees: (payload: {
@@ -475,7 +480,7 @@ export const hubApi = {
     requirement: Requirement
     removedPaths: string[]
     deletedFocusWorkspaceIds: string[]
-    warnings: string[]
+    warnings: HubWarning[]
   }> => callHubRpc('worktree.clean', payload),
 
   listArtifacts: (

@@ -1,15 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { filterVisibleSessions } from '../shared/session-tree.ts'
 import type {
+  HubWarning,
   ManagedSessionRecord,
   ProductPanel,
   Requirement,
   RequirementStatus,
   WorkTaskView,
 } from '../shared/types.ts'
-import { hubApi, HubRpcError } from './api.ts'
+import { hubApi } from './api.ts'
 import { AttentionBar } from './components/AttentionBar.tsx'
 import { SessionStatusDot } from './components/SessionStatusDot.tsx'
+import { formatHubError, formatHubWarnings } from './format-feedback.ts'
 import { useHubT, type ExternalTranslateFn, type LocaleKey } from './locales.ts'
 import { BindSessionModal } from './modals/BindSessionModal.tsx'
 import { CreateRequirementModal } from './modals/CreateRequirementModal.tsx'
@@ -21,12 +23,12 @@ import {
   useHubStore,
   type HubActiveView,
   type HubClientStore,
+  type HubRequirementTab,
 } from './store/hub-store.ts'
 import tokens from './styles/tokens-base.module.css'
 import css from './styles/workbench.module.css'
-import type { HubNoticeKind } from './view-contracts.ts'
+import type { HubNoticeItem, HubNoticeKind, HubNotifyOptions } from './view-contracts.ts'
 import { KanbanBoardView } from './views/KanbanBoardView.tsx'
-import { PlanDiagramView } from './views/PlanDiagramView.tsx'
 import { RequirementCockpit } from './views/RequirementCockpit.tsx'
 import { TopologyView } from './views/TopologyView.tsx'
 
@@ -37,12 +39,6 @@ export interface WorkbenchShellProps {
   openFileInSessionSidebar: (sessionId: string, absolutePath: string) => void
   pickDirectory: () => Promise<string | null>
   stayOnWorkbenchBriefly: (durationMs?: number) => void
-}
-
-interface HubNotice {
-  id: number
-  kind: HubNoticeKind
-  message: string
 }
 
 type PanelModalState =
@@ -64,11 +60,12 @@ interface WorktreeModalState {
   mode: 'enable' | 'clean'
 }
 
-const VIEW_TABS: readonly { id: HubActiveView; labelKey: LocaleKey }[] = [
+const MAX_NOTICES = 3
+
+/** Panel-level navigation tabs only (U-1). Requirement views live inside RequirementCockpit. */
+const PANEL_TABS: readonly { id: Extract<HubActiveView, 'kanban' | 'repo-map'>; labelKey: LocaleKey }[] = [
   { id: 'kanban', labelKey: 'view.kanban' },
-  { id: 'cockpit', labelKey: 'view.cockpit' },
-  { id: 'topology', labelKey: 'view.topology' },
-  { id: 'plan', labelKey: 'view.plan' },
+  { id: 'repo-map', labelKey: 'view.topology' },
 ]
 
 function getStageDotClass(status: RequirementStatus): string {
@@ -99,23 +96,11 @@ function getNoticeBannerClass(kind: HubNoticeKind): string {
   }
 }
 
-function getConnectionDotClass(connectionState: 'connecting' | 'open' | 'reconnecting' | 'closed'): string {
-  switch (connectionState) {
-    case 'open':
-      return css.connOpen!
-    case 'connecting':
-    case 'reconnecting':
-      return css.connConnecting!
-    case 'closed':
-      return css.connClosed!
-  }
-}
-
 /**
  * Top-level Workspace Hub V2 workbench shell:
- * top navigation bar (panel switcher, view tabs, AttentionBar, refresh),
- * collapsible panel sidebar (discussion sessions & requirement quick-jump),
- * active view canvas, toast/banner notifications, and unified modal orchestration.
+ * - Two-level navigation (panel-level Board / Repo map in top bar; requirement detail via cards/breadcrumbs)
+ * - Compact sidebar with Panel discussions + up to 5 recent requirements
+ * - Queued notifications (up to 3 concurrent) with optional action buttons (e.g. 10s archive undo)
  */
 export function WorkbenchShell({
   store,
@@ -129,7 +114,7 @@ export function WorkbenchShell({
   const tr = useHubT(externalT)
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
-  const [notice, setNotice] = useState<HubNotice | null>(null)
+  const [notices, setNotices] = useState<HubNoticeItem[]>([])
   const [creatingDiscussion, setCreatingDiscussion] = useState(false)
 
   // Unified modal states
@@ -141,28 +126,57 @@ export function WorkbenchShell({
   const [worktreeModal, setWorktreeModal] = useState<WorktreeModalState | null>(null)
 
   const noticeSeqRef = useRef(0)
-  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const noticeTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
 
-  const onNotify = useCallback((kind: HubNoticeKind, message: string): void => {
-    if (noticeTimerRef.current !== undefined) {
-      clearTimeout(noticeTimerRef.current)
-      noticeTimerRef.current = undefined
+  const dismissNotice = useCallback((id: string): void => {
+    const timer = noticeTimersRef.current.get(id)
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      noticeTimersRef.current.delete(id)
     }
-    const id = ++noticeSeqRef.current
-    setNotice({ id, kind, message })
-    if (kind !== 'error') {
-      const ttl = kind === 'warn' ? 6000 : 4500
-      noticeTimerRef.current = setTimeout(() => {
-        noticeTimerRef.current = undefined
-        setNotice(prev => (prev?.id === id ? null : prev))
+    setNotices(prev => prev.filter(item => item.id !== id))
+  }, [])
+
+  const onNotify = useCallback((kind: HubNoticeKind, message: string, options?: HubNotifyOptions): void => {
+    const id = `notice_${++noticeSeqRef.current}`
+    const item: HubNoticeItem = {
+      id,
+      kind,
+      message,
+      ...(options?.detail !== undefined ? { detail: options.detail } : {}),
+      ...(options?.action !== undefined ? { action: options.action } : {}),
+    }
+
+    setNotices((prev) => {
+      const next = [...prev, item]
+      if (next.length > MAX_NOTICES) {
+        const dropped = next.splice(0, next.length - MAX_NOTICES)
+        for (const d of dropped) {
+          const timer = noticeTimersRef.current.get(d.id)
+          if (timer !== undefined) {
+            clearTimeout(timer)
+            noticeTimersRef.current.delete(d.id)
+          }
+        }
+      }
+      return next
+    })
+
+    const ttl = options?.durationMs ?? (kind === 'error' ? undefined : kind === 'warn' ? 6000 : 4500)
+    if (ttl !== undefined && ttl > 0) {
+      const timer = setTimeout(() => {
+        noticeTimersRef.current.delete(id)
+        setNotices(prev => prev.filter(entry => entry.id !== id))
       }, ttl)
+      noticeTimersRef.current.set(id, timer)
     }
   }, [])
 
   useEffect(() => () => {
-    if (noticeTimerRef.current !== undefined) {
-      clearTimeout(noticeTimerRef.current)
+    for (const timer of noticeTimersRef.current.values()) {
+      clearTimeout(timer)
     }
+    noticeTimersRef.current.clear()
   }, [])
 
   const snapshot = state.snapshot
@@ -176,25 +190,30 @@ export function WorkbenchShell({
     return panels[0] ?? null
   }, [panels, state.selectedPanelId])
 
-  const panelRequirements: Requirement[] = useMemo(() => {
-    if (snapshot === null || activePanel === null) return []
-    return snapshot.requirements
-      .filter(req => req.panelId === activePanel.id)
-      .sort((a, b) => {
-        const aCanceled = a.status === 'canceled' ? 1 : 0
-        const bCanceled = b.status === 'canceled' ? 1 : 0
-        if (aCanceled !== bCanceled) return aCanceled - bCanceled
-        return b.updatedAt - a.updatedAt
-      })
+  const panelRequirementsById = useMemo(() => {
+    const map = new Map<string, Requirement>()
+    if (snapshot === null || activePanel === null) return map
+    for (const req of snapshot.requirements) {
+      if (req.panelId === activePanel.id) {
+        map.set(req.id, req)
+      }
+    }
+    return map
   }, [snapshot, activePanel])
 
+  const recentRequirements: Requirement[] = useMemo(() => {
+    const items: Requirement[] = []
+    for (const id of state.recentRequirementIds) {
+      const req = panelRequirementsById.get(id)
+      if (req !== undefined) items.push(req)
+    }
+    return items
+  }, [state.recentRequirementIds, panelRequirementsById])
+
   const activeRequirement: Requirement | null = useMemo(() => {
-    if (snapshot === null || state.selectedRequirementId === null) return null
-    const matched = snapshot.requirements.find(req => req.id === state.selectedRequirementId)
-    if (matched === undefined) return null
-    if (activePanel !== null && matched.panelId !== activePanel.id) return null
-    return matched
-  }, [snapshot, state.selectedRequirementId, activePanel])
+    if (state.selectedRequirementId === null) return null
+    return panelRequirementsById.get(state.selectedRequirementId) ?? null
+  }, [panelRequirementsById, state.selectedRequirementId])
 
   const discussionSessions: ManagedSessionRecord[] = useMemo(() => {
     if (snapshot === null || activePanel === null) return []
@@ -206,7 +225,7 @@ export function WorkbenchShell({
       .sort((a, b) => b.boundAt - a.boundAt)
   }, [snapshot, activePanel])
 
-  // Ensure tasks are loaded whenever a requirement is selected and not yet cached.
+  // Ensure tasks are loaded whenever a requirement is opened and not yet cached.
   const loadedTaskReqRef = useRef<Set<string>>(new Set())
   useEffect(() => {
     if (activeRequirement === null) return
@@ -220,7 +239,8 @@ export function WorkbenchShell({
 
   const handleSelectRequirement = useCallback((requirementId: string): void => {
     store.selectRequirement(requirementId)
-    store.setActiveView('cockpit')
+    store.setRequirementTab('tasks')
+    store.setActiveView('requirement')
   }, [store])
 
   const handleQuickEnableWorktree = useCallback((requirementId: string): void => {
@@ -230,15 +250,9 @@ export function WorkbenchShell({
     setWorktreeModal({ requirement: req, mode: 'enable' })
   }, [snapshot, store])
 
-  const handleSwitchTab = useCallback((view: HubActiveView): void => {
-    if ((view === 'cockpit' || view === 'plan') && activeRequirement === null && panelRequirements.length > 0) {
-      const firstReq = panelRequirements[0]
-      if (firstReq !== undefined) {
-        store.selectRequirement(firstReq.id)
-      }
-    }
+  const handleSwitchPanelTab = useCallback((view: Extract<HubActiveView, 'kanban' | 'repo-map'>): void => {
     store.setActiveView(view)
-  }, [activeRequirement, panelRequirements, store])
+  }, [store])
 
   const handleCreateDiscussion = useCallback(async (): Promise<void> => {
     if (activePanel === null || creatingDiscussion) return
@@ -247,47 +261,21 @@ export function WorkbenchShell({
       const result = await hubApi.createPanelDiscussionSession(activePanel.id)
       openSession(result.sessionId)
     } catch (err) {
-      if (err instanceof HubRpcError) {
-        onNotify('error', tr(`errors.${err.code}` as LocaleKey))
-      } else {
-        onNotify('error', err instanceof Error ? err.message : String(err))
-      }
+      const formatted = formatHubError(err, tr)
+      onNotify('error', formatted.message, formatted.detail !== undefined ? { detail: formatted.detail } : undefined)
     } finally {
       setCreatingDiscussion(false)
     }
   }, [activePanel, creatingDiscussion, openSession, onNotify, tr])
 
+  const notifyWarnings = useCallback((warnings: readonly HubWarning[]): void => {
+    if (warnings.length === 0) return
+    onNotify('warn', formatHubWarnings(warnings, tr))
+  }, [onNotify, tr])
+
   const activeRequirementTasks: WorkTaskView[] = activeRequirement !== null
     ? (state.tasksByRequirement[activeRequirement.id] ?? [])
     : []
-
-  const connectionLabel = tr(`connection.${state.connectionState}` as LocaleKey)
-
-  const renderRequirementRequiredEmpty = () => (
-    <div className={css.centerEmpty}>
-      <div className={tokens.emptyState}>
-        <p className={tokens.emptyDesc}>{tr('req.emptySelect')}</p>
-        <div className={css.emptyActions}>
-          <button
-            type="button"
-            className={tokens.btn}
-            onClick={() => store.setActiveView('kanban')}
-          >
-            {tr('req.backToKanban')}
-          </button>
-          {activePanel !== null && (
-            <button
-              type="button"
-              className={`${tokens.btn} ${tokens.btnPrimary}`}
-              onClick={() => setCreateReqModalOpen(true)}
-            >
-              {tr('req.new')}
-            </button>
-          )}
-        </div>
-      </div>
-    </div>
-  )
 
   return (
     <div className={css.shell}>
@@ -343,7 +331,7 @@ export function WorkbenchShell({
         </div>
 
         <nav className={css.topbarTabs} aria-label={tr('sidebar.label')}>
-          {VIEW_TABS.map((tab) => {
+          {PANEL_TABS.map((tab) => {
             const isActive = state.activeView === tab.id
             return (
               <button
@@ -352,7 +340,7 @@ export function WorkbenchShell({
                 className={`${css.tabBtn} ${isActive ? css.tabBtnActive : ''}`}
                 aria-current={isActive ? 'page' : undefined}
                 disabled={activePanel === null}
-                onClick={() => handleSwitchTab(tab.id)}
+                onClick={() => handleSwitchPanelTab(tab.id)}
               >
                 {tr(tab.labelKey)}
               </button>
@@ -370,11 +358,6 @@ export function WorkbenchShell({
             onOpenRequirement={handleSelectRequirement}
             onQuickEnableWorktree={handleQuickEnableWorktree}
           />
-          <span
-            className={`${css.connDot} ${getConnectionDotClass(state.connectionState)}`}
-            title={connectionLabel}
-            aria-label={connectionLabel}
-          />
           <button
             type="button"
             className={`${tokens.btn} ${tokens.btnSm}`}
@@ -388,11 +371,11 @@ export function WorkbenchShell({
         </div>
       </header>
 
-      {(state.error !== null || notice !== null) && (
+      {(state.error !== null || notices.length > 0) && (
         <div className={css.noticeStack}>
           {state.error !== null && (
-            <div className={`${tokens.banner} ${tokens.bannerError}`} role="alert">
-              <span>{state.error}</span>
+            <div className={`${tokens.banner} ${tokens.bannerError}`} role="alert" title={state.error}>
+              <span>{tr('errors.internal-error')}</span>
               <span className={css.noticeActions}>
                 <button
                   type="button"
@@ -406,23 +389,38 @@ export function WorkbenchShell({
               </span>
             </div>
           )}
-          {notice !== null && (
+          {notices.map((notice) => (
             <div
+              key={notice.id}
               className={`${tokens.banner} ${getNoticeBannerClass(notice.kind)}`}
               role={notice.kind === 'error' ? 'alert' : 'status'}
+              title={notice.detail}
             >
               <span>{notice.message}</span>
               <span className={css.noticeActions}>
+                {notice.action !== undefined && (
+                  <button
+                    type="button"
+                    className={`${tokens.btn} ${tokens.btnSm}`}
+                    onClick={() => {
+                      const fn = notice.action!.onClick
+                      dismissNotice(notice.id)
+                      fn()
+                    }}
+                  >
+                    {notice.action.label}
+                  </button>
+                )}
                 <button
                   type="button"
                   className={`${tokens.btn} ${tokens.btnGhost} ${tokens.btnSm}`}
-                  onClick={() => setNotice(null)}
+                  onClick={() => dismissNotice(notice.id)}
                 >
                   {tr('common.close')}
                 </button>
               </span>
             </div>
-          )}
+          ))}
         </div>
       )}
 
@@ -471,7 +469,7 @@ export function WorkbenchShell({
 
             <section className={css.sideSection}>
               <div className={css.sideHeader}>
-                <span className={css.sideTitle}>{tr('req.listTitle')}</span>
+                <span className={css.sideTitle}>{tr('sidebar.recentRequirements')}</span>
                 <button
                   type="button"
                   className={`${tokens.btn} ${tokens.btnGhost} ${tokens.btnSm}`}
@@ -480,12 +478,12 @@ export function WorkbenchShell({
                   {tr('req.new')}
                 </button>
               </div>
-              {panelRequirements.length === 0 ? (
-                <div className={css.sideEmpty}>{tr('common.empty')}</div>
+              {recentRequirements.length === 0 ? (
+                <div className={css.sideEmpty}>{tr('sidebar.recentEmpty')}</div>
               ) : (
                 <div className={css.sideList}>
-                  {panelRequirements.map((req) => {
-                    const isSelected = activeRequirement?.id === req.id
+                  {recentRequirements.map((req) => {
+                    const isSelected = state.activeView === 'requirement' && activeRequirement?.id === req.id
                     const summary = snapshot?.taskSummaries[req.id]
                     const statusKey = `req.status.${req.status}` as LocaleKey
                     return (
@@ -552,61 +550,66 @@ export function WorkbenchShell({
               }
               onNotify={onNotify}
             />
-          ) : state.activeView === 'cockpit' ? (
-            activeRequirement !== null ? (
-              <RequirementCockpit
-                store={store}
-                state={state}
-                panel={activePanel}
-                requirement={activeRequirement}
-                t={tr}
-                onBackToKanban={() => store.setActiveView('kanban')}
-                onOpenSession={openSession}
-                onOpenFileInSessionSidebar={openFileInSessionSidebar}
-                onStayOnWorkbenchBriefly={stayOnWorkbenchBriefly}
-                onOpenTaskEdit={(editingTask?: WorkTaskView) =>
-                  setTaskEditModal({
-                    requirement: activeRequirement,
-                    ...(editingTask !== undefined ? { editingTask } : {}),
-                  })
-                }
-                onOpenFanOut={(selectedTasks: WorkTaskView[]) =>
-                  setFanOutModal({ requirement: activeRequirement, selectedTasks })
-                }
-                onOpenBindSession={() => setBindSessionModal(activeRequirement)}
-                onOpenWorktreeModal={(mode: 'enable' | 'clean') =>
-                  setWorktreeModal({ requirement: activeRequirement, mode })
-                }
-                onSwitchView={(view: HubActiveView) => store.setActiveView(view)}
-                onNotify={onNotify}
-              />
-            ) : (
-              renderRequirementRequiredEmpty()
-            )
-          ) : state.activeView === 'topology' ? (
+          ) : state.activeView === 'repo-map' ? (
             <TopologyView
               store={store}
               state={state}
               panel={activePanel}
-              requirement={activeRequirement}
               t={tr}
               onSelectRequirement={handleSelectRequirement}
               onOpenSession={openSession}
             />
           ) : activeRequirement !== null ? (
-            <PlanDiagramView
+            <RequirementCockpit
               store={store}
               state={state}
+              panel={activePanel}
               requirement={activeRequirement}
+              activeTab={state.requirementTab}
+              onSelectTab={(tab: HubRequirementTab) => store.setRequirementTab(tab)}
               t={tr}
+              onBackToKanban={() => store.setActiveView('kanban')}
               onOpenSession={openSession}
-              onOpenTaskEdit={(editingTask: WorkTaskView) =>
-                setTaskEditModal({ requirement: activeRequirement, editingTask })
+              onOpenFileInSessionSidebar={openFileInSessionSidebar}
+              onStayOnWorkbenchBriefly={stayOnWorkbenchBriefly}
+              onOpenTaskEdit={(editingTask?: WorkTaskView) =>
+                setTaskEditModal({
+                  requirement: activeRequirement,
+                  ...(editingTask !== undefined ? { editingTask } : {}),
+                })
               }
+              onOpenFanOut={(selectedTasks: WorkTaskView[]) =>
+                setFanOutModal({ requirement: activeRequirement, selectedTasks })
+              }
+              onOpenBindSession={() => setBindSessionModal(activeRequirement)}
+              onOpenWorktreeModal={(mode: 'enable' | 'clean') =>
+                setWorktreeModal({ requirement: activeRequirement, mode })
+              }
+              onSwitchView={(view: HubActiveView) => store.setActiveView(view)}
               onNotify={onNotify}
             />
           ) : (
-            renderRequirementRequiredEmpty()
+            <div className={css.centerEmpty}>
+              <div className={tokens.emptyState}>
+                <p className={tokens.emptyDesc}>{tr('req.emptySelect')}</p>
+                <div className={css.emptyActions}>
+                  <button
+                    type="button"
+                    className={tokens.btn}
+                    onClick={() => store.setActiveView('kanban')}
+                  >
+                    {tr('req.backToKanban')}
+                  </button>
+                  <button
+                    type="button"
+                    className={`${tokens.btn} ${tokens.btnPrimary}`}
+                    onClick={() => setCreateReqModalOpen(true)}
+                  >
+                    {tr('req.new')}
+                  </button>
+                </div>
+              </div>
+            </div>
           )}
         </main>
       </div>
@@ -618,17 +621,14 @@ export function WorkbenchShell({
           t={tr}
           pickDirectory={pickDirectory}
           onClose={() => setPanelModal(null)}
-          onSaved={(savedPanel: ProductPanel, warnings: string[]) => {
+          onSaved={(savedPanel: ProductPanel, warnings: HubWarning[]) => {
             store.selectPanel(savedPanel.id)
-            if (warnings.length > 0) {
-              onNotify('warn', warnings.join(' · '))
-            }
+            notifyWarnings(warnings)
             setPanelModal(null)
           }}
           onDeleted={() => {
             setPanelModal(null)
           }}
-          onNotify={onNotify}
         />
       )}
 
@@ -639,15 +639,13 @@ export function WorkbenchShell({
           t={tr}
           pickDirectory={pickDirectory}
           onClose={() => setCreateReqModalOpen(false)}
-          onCreated={(requirement: Requirement, warnings: string[]) => {
+          onCreated={(requirement: Requirement, warnings: HubWarning[]) => {
             store.selectRequirement(requirement.id)
-            store.setActiveView('cockpit')
-            if (warnings.length > 0) {
-              onNotify('warn', warnings.join(' · '))
-            }
+            store.setRequirementTab('tasks')
+            store.setActiveView('requirement')
+            notifyWarnings(warnings)
             setCreateReqModalOpen(false)
           }}
-          onNotify={onNotify}
         />
       )}
 
@@ -658,13 +656,10 @@ export function WorkbenchShell({
           {...(taskEditModal.editingTask !== undefined ? { editingTask: taskEditModal.editingTask } : {})}
           t={tr}
           onClose={() => setTaskEditModal(null)}
-          onSaved={(warnings: string[]) => {
-            if (warnings.length > 0) {
-              onNotify('warn', warnings.join(' · '))
-            }
+          onSaved={(warnings: HubWarning[]) => {
+            notifyWarnings(warnings)
             setTaskEditModal(null)
           }}
-          onNotify={onNotify}
         />
       )}
 
@@ -675,15 +670,20 @@ export function WorkbenchShell({
           promptDispatchAvailable={snapshot?.capabilities.promptDispatchAvailable ?? false}
           t={tr}
           onClose={() => setFanOutModal(null)}
-          onDispatched={(count: number, warnings: string[]) => {
-            if (warnings.length > 0) {
-              onNotify('warn', `${tr('task.fanOutResult', { count })} · ${warnings.join(' · ')}`)
+          onDispatched={({ dispatchedCount, failedCount, warnings }) => {
+            const warningText = warnings.length > 0 ? `；${formatHubWarnings(warnings, tr)}` : ''
+            if (failedCount > 0) {
+              onNotify(
+                'warn',
+                `${tr('task.fanOutPartialResult', { dispatched: dispatchedCount, failed: failedCount })}${warningText}`,
+              )
+            } else if (warnings.length > 0) {
+              onNotify('warn', `${tr('task.fanOutResult', { count: dispatchedCount })}${warningText}`)
             } else {
-              onNotify('info', tr('task.fanOutResult', { count }))
+              onNotify('info', tr('task.fanOutResult', { count: dispatchedCount }))
             }
             setFanOutModal(null)
           }}
-          onNotify={onNotify}
         />
       )}
 
@@ -695,7 +695,6 @@ export function WorkbenchShell({
           t={tr}
           onClose={() => setBindSessionModal(null)}
           onBound={() => setBindSessionModal(null)}
-          onNotify={onNotify}
         />
       )}
 
@@ -706,13 +705,10 @@ export function WorkbenchShell({
           windowsSandboxRestricted={snapshot?.capabilities.windowsSandboxRestricted ?? false}
           t={tr}
           onClose={() => setWorktreeModal(null)}
-          onCompleted={(warnings: string[]) => {
-            if (warnings.length > 0) {
-              onNotify('warn', warnings.join(' · '))
-            }
+          onCompleted={(warnings: HubWarning[]) => {
+            notifyWarnings(warnings)
             setWorktreeModal(null)
           }}
-          onNotify={onNotify}
         />
       )}
     </div>

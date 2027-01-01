@@ -4,7 +4,9 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as clientEntry from '../src/client/index.ts'
-import { en, zh } from '../src/client/locales.ts'
+import { HubRpcError } from '../src/client/api.ts'
+import { formatHubError, formatHubWarnings } from '../src/client/format-feedback.ts'
+import { createTranslator, en, zh } from '../src/client/locales.ts'
 import {
   HubClientStore,
   type DshSessionStatusLike,
@@ -349,13 +351,14 @@ describe('V2 client entry contract, hidden defenses & optional DSH 0.4 bridges',
       // Non-requirement session returns empty list.
       expect(activity.observe('s_unknown').getSnapshot()).toEqual([])
 
-      // Status update notifies activity observer.
+      // Status update notifies activity observer; once bound to DSH sessionStatus (S-2),
+      // an empty DSH map means no sibling is active (never falls back to stale runtime.active).
       const listener = vi.fn()
       const unsub = obs.subscribe(listener)
       statusMap = new Map()
       for (const fn of statusListeners) fn()
       expect(listener).toHaveBeenCalledTimes(1)
-      expect(obs.getSnapshot().map(i => i.id)).toEqual(['s_sib_run']) // still active via runtime.active
+      expect(obs.getSnapshot()).toEqual([])
       unsub()
     } finally {
       rich.disposeAll()
@@ -386,6 +389,48 @@ describe('V2 client entry contract, hidden defenses & optional DSH 0.4 bridges',
       expect(enJson[key], `locale/en.json mismatch on ${key}`).toBe(enVal)
       expect(extractPlaceholders(enVal), `placeholder mismatch on ${key}`).toEqual(extractPlaceholders(zhVal))
     }
+  })
+
+  it('formatHubError & formatHubWarnings keep Chinese copy clean and separate raw English details (S-7)', () => {
+    const tZh = createTranslator(undefined, 'zh')
+
+    // Transition error translates stage labels and puts raw English in detail, not message.
+    const transErr = new HubRpcError(
+      'requirement-invalid-transition',
+      409,
+      'Cannot transition requirement from shaping to completed',
+      { from: 'shaping', to: 'completed', allowed: ['triage', 'in_progress', 'canceled'] },
+    )
+    const formattedTrans = formatHubError(transErr, tZh)
+    expect(formattedTrans.code).toBe('requirement-invalid-transition')
+    expect(formattedTrans.message).toContain('方案中')
+    expect(formattedTrans.message).toContain('已完成')
+    expect(formattedTrans.message).toContain('开发中')
+    expect(formattedTrans.message).not.toContain('Cannot transition')
+    expect(formattedTrans.detail).toContain('Cannot transition')
+
+    // bad-request extracts field name for inline form highlighting.
+    const fieldErr = new HubRpcError('bad-request', 400, 'Invalid title', { field: 'title' })
+    const formattedField = formatHubError(fieldErr, tZh)
+    expect(formattedField.field).toBe('title')
+    expect(formattedField.message).not.toContain('Invalid title')
+    expect(formattedField.detail).toBe('Invalid title')
+
+    // Structured HubWarning array translates cleanly via warning code.
+    const warningText = formatHubWarnings(
+      [
+        {
+          code: 'write-scope-batch-overlap',
+          params: { taskA: 'T-1', taskB: 'T-2', scope: 'src/auth' },
+          message: 'Raw English fallback',
+        },
+      ],
+      tZh,
+    )
+    expect(warningText).toContain('T-1')
+    expect(warningText).toContain('T-2')
+    expect(warningText).toContain('src/auth')
+    expect(warningText).not.toContain('Raw English fallback')
   })
 })
 
@@ -549,7 +594,11 @@ describe('V2 end-to-end smoke flow (real persistence + RPC + SSE + Agent tools +
         customPromptPrefix: 'Wave 1:',
       })
       expect(fanOut.dispatched).toHaveLength(2)
-      expect(fanOut.warnings.some(w => w.includes('T-1') && w.includes('T-2'))).toBe(true)
+      expect(
+        fanOut.warnings.some(
+          w => w.code === 'write-scope-batch-overlap' && w.message.includes('T-1') && w.message.includes('T-2'),
+        ),
+      ).toBe(true)
       expect(fakeDsh.promptRequests).toHaveLength(2)
 
       // Because proj_api is a worktree, dispatching created a temporary managed focus workspace.
@@ -561,10 +610,11 @@ describe('V2 end-to-end smoke flow (real persistence + RPC + SSE + Agent tools +
       const t1SessionId = fanOut.dispatched[0]!.sessionId
       const t2SessionId = fanOut.dispatched[1]!.sessionId
 
-      // Client store received live tasks.changed + session.changed updates (non-blank active sessions).
+      // Client store received live tasks.changed + session.changed updates (S-2: no fabricated active: true runtime).
       const clientTasksAfterFanOut: WorkTaskView[] = clientStore.getSnapshot().tasksByRequirement[reqId] ?? []
       expect(clientTasksAfterFanOut.filter(t => t.status === 'in_progress')).toHaveLength(2)
-      expect(clientStore.getSnapshot().snapshot?.sessionRuntime[t1SessionId]?.blank).toBe(false)
+      expect(clientStore.getSnapshot().snapshot?.sessions[t1SessionId]?.source).toBe('task-dispatch')
+      expect(clientStore.getSnapshot().snapshot?.sessionRuntime[t1SessionId]?.active).toBe(false)
 
       // 4. Complete T-1 & T-2 via Agent tool `task_handoff` -> unlocks downstream T-3!
       const tools = new Map(createAgentTools(services).map(t => [t.name, t]))

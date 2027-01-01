@@ -1,20 +1,12 @@
 import { useEffect, useMemo, useState } from 'react'
-import { hubApi, HubRpcError } from '../api.ts'
-import type { LocaleKey, TranslateFn } from '../locales.ts'
+import { hubApi } from '../api.ts'
+import { formatHubError, type FormattedHubError } from '../format-feedback.ts'
 import modalCss from '../styles/modals.module.css'
 import baseCss from '../styles/tokens-base.module.css'
 import type { BindSessionModalProps } from '../view-contracts.ts'
 
-function formatRpcError(err: unknown, t: TranslateFn): string {
-  if (err instanceof HubRpcError) {
-    const key = `errors.${err.code}` as LocaleKey
-    return `${t(key)} (${err.message})`
-  }
-  return err instanceof Error ? err.message : String(err)
-}
-
 /**
- * Bind an existing unbound host session to a requirement, with optional sub-project
+ * Bind an existing unbound host session to a requirement, with optional project
  * and WorkTask tagging (explicit `null` clears optional bindings).
  */
 export function BindSessionModal({
@@ -24,14 +16,13 @@ export function BindSessionModal({
   t,
   onClose,
   onBound,
-  onNotify,
 }: BindSessionModalProps) {
   const [search, setSearch] = useState('')
   const [selectedSessionId, setSelectedSessionId] = useState<string>('')
   const [projectId, setProjectId] = useState<string>('')
   const [taskId, setTaskId] = useState<string>('')
   const [submitting, setSubmitting] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<FormattedHubError | null>(null)
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
@@ -68,9 +59,7 @@ export function BindSessionModal({
       onBound()
       onClose()
     } catch (err: unknown) {
-      const msg = formatRpcError(err, t)
-      setError(msg)
-      onNotify('error', msg)
+      setError(formatHubError(err, t))
     } finally {
       setSubmitting(false)
     }
@@ -105,8 +94,8 @@ export function BindSessionModal({
 
         <div className={modalCss.body}>
           {error !== null && (
-            <div className={`${baseCss.banner} ${baseCss.bannerError}`}>
-              <span>{error}</span>
+            <div className={`${baseCss.banner} ${baseCss.bannerError}`} role="alert" title={error.detail}>
+              <span>{error.message}</span>
             </div>
           )}
 

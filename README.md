@@ -5,39 +5,38 @@
 <h1 align="center">@laoyuehanni/dsh-workspace-hub</h1>
 
 <p align="center">
-  Multi-repo AI requirement kanban and multi-agent delivery command center for DeepSeek Harness (dsh) 0.4.
+  Manage multiple repositories for a product in one DeepSeek Harness (dsh) 0.4 panel: open requirement workspaces, split tasks, run multiple agents in parallel, and track progress.
 </p>
 
 <p align="center">
   <a href="./README.zh.md">中文文档</a> · <a href="./docs/DETAIL.md">Full guide</a> · <a href="./docs/SPEC-V2.md">Architecture spec (V2)</a> · <a href="./CHANGELOG.md">Changelog</a>
 </p>
 
-## Overview
+## What it does
 
-Workspace Hub V2 upgrades multi-project management into a four-layer model: `ProductPanel → Requirement → WorkTask DAG → ManagedSession`. Register dozens of local repositories with zero workspace clutter, spin up one multi-directory DSH 0.4 workspace per requirement on demand, coordinate parallel agents through a portable task DAG, and monitor delivery across the workbench and Chat view with zero third-party runtime dependencies.
+Built for DeepSeek Harness (DSH 0.4) developers working across multiple repositories. Register a product's local repositories inside a panel without creating cluttered DSH workspaces upfront, spin up one multi-directory workspace per requirement when needed, coordinate parallel agents through a local task file, and follow progress across the board, requirement detail, and Chat view.
 
 ## Key capabilities
 
-- **Fixed 5+1 requirement state machine and panel kanban**: Move requirements across `triage`, `shaping`, `in_progress`, `in_review`, `completed`, and `canceled` with drag-and-drop columns, soft WIP limit alerts (default `3`), and cross-requirement main-repo collision badges.
-- **Requirement cockpit and portable task DAG**: Store requirement metadata and task graphs alongside the requirement directory in `<reqDir>/.workspace-hub/{manifest.json,tasks.jsonl}` with CAS optimistic locking (`revision`), DFS cycle checks, `writeScopes` overlap warnings, structured `handoff` receipts, single or batch Fan-Out dispatch, cross-repo delivery readiness matrix, coordinator/sub-session lineage tree, and read-only shared artifact drawer.
-- **Dual-mode topology and live DAG / Mermaid views**: Switch between the requirement four-layer SVG topology graph and panel-level shared-repo collision graph; render live `WorkTask` DAG flowcharts linked directly to tasks and sessions alongside a zero-bloat native SVG renderer for static Mermaid `flowchart` and `gantt` documents.
-- **Full DSH 0.4 integration with graceful degradation**: Optional injections power the top-bar `AttentionBar` (consuming `uiSession:sessionStatus`), the Chat right-panel `ChatRequirementCard` (`conversation.session.panel.section`), `sessionPanelActivities` dynamic island updates, `/hub` and `/task` slash commands (`ctx.commands`), and real-time incremental updates via SSE (`GET /api/workspace-hub/events`) backed by 27 Schemastery-validated RPC actions (`POST /api/workspace-hub/rpc`). Missing optional host services degrade silently with zero errors.
-- **Conservative lifecycle and safety governance**: Multi-repo worktree creation uses Saga rollback compensation on partial failure; cleaning worktrees optionally unregisters temporary focus workspaces while keeping all session logs; batch archiving skips running sessions and supports one-click undo with pinned-state restoration.
-- **7 agent tools and 4-role dynamic context**: Provides `panel_overview`, `requirement_create`, `requirement_update`, `requirement_session_bind`, `task_upsert`, `task_ready`, and `task_handoff`, paired with dynamic `systemPrompt.context` injection for `discussion`, `coordinator`, `project-focus`, and `derived` sessions.
-- **Two-layer storage and soft plugin ecosystem**: Global shards live in `$DSH_HOME/workspace-hub/{registry,sessions,archives}.json` (atomic writes with `.bak` fallback); per-requirement data lives in `<reqDir>/.workspace-hub/{manifest.json,tasks.jsonl}`. Soft-integrates with `@laoyuehanni/dsh-session-tools` and `@laoyuehanni/dsh-git-worktree` without adding runtime dependencies.
+- **Two-level workbench and board**: Top navigation stays focused on panel views (Board and Repo map); clicking a requirement opens its detail view with sub-tabs (Tasks, Dependencies, Repositories, Sessions, Files). Supports drag-and-drop plus accessible card menus, soft WIP limit warnings (default `3`), and direct main-repo conflict indicators.
+- **Enforced requirement workflow**: Transitions across `triage`, `shaping`, `in_progress`, `in_review`, `completed`, and `canceled` follow a shared transition table with flexible rollbacks and advisory next-stage hints.
+- **Local-first task storage with data-loss protection**: Tasks live in `<reqDir>/.workspace-hub/tasks.jsonl` using a 4-status model (`pending`, `in_progress`, `done`, `canceled`) plus optional `blockedReason`. Read failures never overwrite tasks with an empty cache; external edits are detected via `mtime`/`size` before writes; corrupt lines trigger a `.corrupt-*` backup before rewrite. `manifest.json` is an exported copy only.
+- **Unified task dispatch and claiming**: Humans and agents share the same readiness checks, CAS concurrency protection, and partial-failure reporting (`{ dispatched, failed, warnings }`).
+- **9 agent tools and 4-role prompt context**: Provides `panel_overview`, `requirement_create`, `requirement_update`, `requirement_session_bind`, `task_upsert`, `task_ready`, `task_dispatch`, `task_claim`, and `task_handoff`, along with role-scoped context for discussion, coordinator, project, and derived sessions.
+- **Real-time sync and optional DSH integrations**: Streams incremental SSE updates, powers the top-bar Attention summary (with `uiSession:sessionStatus` as authority when bound), adds a Chat requirement card and parallel session activity notifications, and registers `/hub` and `/task` commands. Soft-integrates with `@laoyuehanni/dsh-git-worktree` and `@laoyuehanni/dsh-session-tools`.
+- **Conservative lifecycle**: Completing or canceling a requirement never deletes local folders, DSH workspaces, or Worktrees. Multi-repo Worktree creation rolls back newly created trees on partial failure; session archiving offers a 10-second undo action in notifications.
 
 ## Architecture at a glance
 
 | Surface | Path / contract |
 |---|---|
 | Global storage shards | `$DSH_HOME/workspace-hub/{registry,sessions,archives}.json` (with `.bak`) |
-| Requirement portable data | `<reqDir>/.workspace-hub/{manifest.json,tasks.jsonl}` |
-| RPC endpoint | `POST /api/workspace-hub/rpc` (27 Schemastery-validated actions) |
-| Real-time event stream | `GET /api/workspace-hub/events` (SSE with monotonic `rev` & replay buffer) |
-| Workbench views | `KanbanBoardView`, `RequirementCockpit`, `TopologyView`, `PlanDiagramView` |
-| Modals | Panel settings, create requirement, task edit, Fan-Out, bind session, worktree |
+| Requirement folder files | `<reqDir>/.workspace-hub/tasks.jsonl` (source of truth) and `manifest.json` (exported copy) |
+| RPC endpoint | `POST /api/workspace-hub/rpc` (27 Schemastery-validated actions, structured errors and `HubWarning[]`) |
+| Real-time stream | `GET /api/workspace-hub/events` (SSE with monotonic `rev` and replay buffer) |
+| Workbench views | Board (`KanbanBoardView`), Repo map (`TopologyView`), Requirement detail (`RequirementCockpit` with Tasks / Dependencies / Repositories / Sessions / Files) |
 | Slash commands | `/hub`, `/task [ready \| done <id> [summary] \| add <title>]` |
-| Agent tools | `panel_overview`, `requirement_create`, `requirement_update`, `requirement_session_bind`, `task_upsert`, `task_ready`, `task_handoff` |
+| Agent tools (9) | `panel_overview`, `requirement_create`, `requirement_update`, `requirement_session_bind`, `task_upsert`, `task_ready`, `task_dispatch`, `task_claim`, `task_handoff` |
 
 ## Installation
 

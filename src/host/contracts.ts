@@ -13,6 +13,7 @@ import type {
   HubRpcPayloadMap,
   HubRpcResultMap,
   HubStateSnapshot,
+  HubWarning,
   ManagedSessionRecord,
   ManagedSessionRole,
   ManagedSessionSource,
@@ -435,7 +436,7 @@ export interface ArtifactsServiceLike {
 export interface EnsureWorkspaceResult {
   workspaceId: string
   reusedExistingWorkspace: boolean
-  warnings: string[]
+  warnings: HubWarning[]
 }
 
 export interface DshAdapterLike {
@@ -446,13 +447,13 @@ export interface DshAdapterLike {
     dirPath: string
     mountedPaths: readonly string[]
   }): Promise<EnsureWorkspaceResult>
-  syncRequirementResources(workspaceId: string, dirPath: string, mountedPaths: readonly string[]): Promise<string[]>
+  syncRequirementResources(workspaceId: string, dirPath: string, mountedPaths: readonly string[]): Promise<HubWarning[]>
   ensurePanelDiscussionWorkspace(panel: ProductPanel): Promise<{ workspaceId: string; created: boolean }>
   ensureProjectFocusWorkspace(input: {
     panelName: string
     projectName: string
     path: string
-  }): Promise<{ workspaceId: string; created: boolean; warnings: string[] }>
+  }): Promise<{ workspaceId: string; created: boolean; warnings: HubWarning[] }>
   deleteWorkspace(workspaceId: string): Promise<boolean>
   isSessionTitlePinned(sessionId: string): Promise<boolean>
   createSessionInWorkspace(workspaceId: string, title?: string): Promise<{ sessionId: string; cwd?: string }>
@@ -512,7 +513,7 @@ export interface WorktreeBridgeLike {
     baseBranches?: Record<string, string>
   }): Promise<{
     projects: RequirementProjectRef[]
-    warnings: string[]
+    warnings: HubWarning[]
   }>
   cleanForRequirement(
     req: Requirement,
@@ -520,7 +521,7 @@ export interface WorktreeBridgeLike {
   ): Promise<{
     projects: RequirementProjectRef[]
     removedPaths: string[]
-    warnings: string[]
+    warnings: HubWarning[]
   }>
 }
 
@@ -547,7 +548,7 @@ export interface RequirementServiceLike {
   inspectHealth(requirementId: string): Promise<RequirementHealthReport>
   createSession(
     input: HubRpcPayloadMap['session.create'],
-    options?: { reuseBlankDraft?: boolean },
+    options?: { reuseBlankDraft?: boolean; publishTaskEvent?: boolean },
   ): Promise<HubRpcResultMap['session.create']>
   bindOrUnbindSession(input: HubRpcPayloadMap['session.bind']): Promise<HubRpcResultMap['session.bind']>
   archiveSessions(requirementId: string, options?: { stopActivity?: boolean }): Promise<ArchiveSessionsResult>
@@ -559,20 +560,38 @@ export interface RequirementServiceLike {
 
 export interface TaskServiceLike {
   listTasks(input: HubRpcPayloadMap['task.list']): Promise<HubRpcResultMap['task.list']>
-  upsertTasks(input: HubRpcPayloadMap['task.upsert']): Promise<HubRpcResultMap['task.upsert']>
+  upsertTasks(
+    input: HubRpcPayloadMap['task.upsert'],
+    options?: { requireExpectedRevision?: boolean },
+  ): Promise<
+    HubRpcResultMap['task.upsert'] & {
+      changedTasks?: WorkTaskView[]
+      newlyReadyTasks?: WorkTaskView[]
+    }
+  >
   deleteTask(input: HubRpcPayloadMap['task.delete']): Promise<HubRpcResultMap['task.delete']>
   handoffTask(
     input: HubRpcPayloadMap['task.handoff'],
-    options?: { callerSessionId?: string },
+    options?: { callerSessionId?: string; requireRevisionForNonOwner?: boolean },
   ): Promise<HubRpcResultMap['task.handoff']>
+  claimTask(input: {
+    requirementId: string
+    taskId: string
+    sessionId: string
+    expectedRevision?: number
+    reassign?: boolean
+    publishEvent?: boolean
+  }): Promise<{ task: WorkTaskView; summary: RequirementTaskSummary }>
   dispatchTasks(input: HubRpcPayloadMap['task.dispatch']): Promise<HubRpcResultMap['task.dispatch']>
   getReadySummary(
     requirementId: string,
     projectId?: string,
+    options?: { includeAll?: boolean },
   ): Promise<{
     readyTasks: WorkTaskView[]
     blockedTasks: WorkTaskView[]
     inProgressTasks: WorkTaskView[]
+    allTasks?: WorkTaskView[]
     summary: RequirementTaskSummary
   }>
 }

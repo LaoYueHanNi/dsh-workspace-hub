@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -410,29 +410,97 @@ describe('V2 Storage Engine & ArtifactsService', () => {
       expect(summaries[req.id]?.total).toBe(5)
     })
 
-    it('gracefully tolerates offline requirement directories and corrupted JSONL lines', async () => {
+    it('rejects offline requirement directories loudly without corrupting cache, detects external writes, backs up corrupt JSONL before overwrite, and auto-migrates legacy statuses (S-1 + M-1)', async () => {
       const warnings: string[] = []
       const taskStore = new TaskStore({ onWarning: msg => warnings.push(msg) })
 
+      // 1. Offline requirement dir throws requirement-dir-unavailable (409) and never poisons cache.
       const offlineReq = makeReq('req-offline', join(tempRoot, 'does-not-exist'))
-      const offlineTasks = await taskStore.listTasks(offlineReq)
-      expect(offlineTasks).toEqual([])
-      expect(warnings.some(w => w.includes('unavailable'))).toBe(true)
+      await expect(taskStore.listTasks(offlineReq)).rejects.toMatchObject({
+        code: 'requirement-dir-unavailable',
+        httpStatus: 409,
+      })
+      await expect(taskStore.mutateTasks(offlineReq, () => {})).rejects.toMatchObject({
+        code: 'requirement-dir-unavailable',
+        httpStatus: 409,
+      })
+      expect(taskStore.getCachedTasks(offlineReq.id)).toBeUndefined()
 
-      const badDir = join(tempRoot, 'req-bad-jsonl')
-      await mkdir(join(badDir, '.workspace-hub'), { recursive: true })
-      const validTask = makeTask('req-bad', 'T-1', 'pending')
+      const preloaded = await taskStore.preloadSummaries([offlineReq])
+      expect(preloaded[offlineReq.id]?.unavailable).toBe(true)
+      expect(taskStore.getCachedTasks(offlineReq.id)).toBeUndefined()
+
+      // 2. External modification on disk is detected via mtime/size before mutateTasks writes.
+      const extDir = join(tempRoot, 'req-external')
+      await mkdir(join(extDir, '.workspace-hub'), { recursive: true })
+      const extReq = makeReq('req-ext', extDir)
+      const extJsonlPath = join(extDir, '.workspace-hub', 'tasks.jsonl')
       await writeFile(
-        join(badDir, '.workspace-hub', 'tasks.jsonl'),
-        `${JSON.stringify(validTask)}\n{broken json\n{"id":"bad-shape"}\n`,
+        extJsonlPath,
+        `${JSON.stringify(makeTask(extReq.id, 'T-1'))}\n${JSON.stringify(makeTask(extReq.id, 'T-2'))}\n`,
         'utf8',
       )
+      expect((await taskStore.listTasks(extReq)).map(t => t.id)).toEqual(['T-1', 'T-2'])
+
+      // External process appends T-3 directly to tasks.jsonl.
+      await writeFile(
+        extJsonlPath,
+        `${JSON.stringify(makeTask(extReq.id, 'T-1'))}\n${JSON.stringify(makeTask(extReq.id, 'T-2'))}\n${JSON.stringify(makeTask(extReq.id, 'T-3'))}\n`,
+        'utf8',
+      )
+      await taskStore.mutateTasks(extReq, (draft) => {
+        draft.push(makeTask(extReq.id, 'T-4'))
+      })
+      expect((await taskStore.listTasks(extReq)).map(t => t.id)).toEqual(['T-1', 'T-2', 'T-3', 'T-4'])
+
+      // 3. Corrupted JSONL lines are skipped on read and backed up to tasks.jsonl.corrupt-* before rewrite.
+      const badDir = join(tempRoot, 'req-bad-jsonl')
+      const badHubDir = join(badDir, '.workspace-hub')
+      await mkdir(badHubDir, { recursive: true })
+      const validTask = makeTask('req-bad', 'T-1', 'pending')
+      const rawCorruptContent = `${JSON.stringify(validTask)}\n{broken json\n{"id":"bad-shape"}\n`
+      await writeFile(join(badHubDir, 'tasks.jsonl'), rawCorruptContent, 'utf8')
 
       const badReq = makeReq('req-bad', badDir)
       const loaded = await taskStore.listTasks(badReq)
       expect(loaded).toHaveLength(1)
       expect(loaded[0]?.id).toBe('T-1')
       expect(warnings.filter(w => w.includes('Skipped')).length).toBe(2)
+
+      await taskStore.mutateTasks(badReq, (draft) => {
+        draft.push(makeTask('req-bad', 'T-2', 'pending'))
+      })
+      const entries = await readdir(badHubDir)
+      const backups = entries.filter(name => name.startsWith('tasks.jsonl.corrupt-'))
+      expect(backups).toHaveLength(1)
+      const backupContent = await readFile(join(badHubDir, backups[0]!), 'utf8')
+      expect(backupContent).toBe(rawCorruptContent)
+
+      // 4. Legacy 6-state statuses auto-migrate on read: in_review -> done; blocked -> pending + blockedReason.
+      const legacyDir = join(tempRoot, 'req-legacy')
+      await mkdir(join(legacyDir, '.workspace-hub'), { recursive: true })
+      const legacyLines = [
+        JSON.stringify({ ...makeTask('req-legacy', 'T-1'), status: 'in_review' }),
+        JSON.stringify({
+          ...makeTask('req-legacy', 'T-2'),
+          status: 'blocked',
+          handoff: { summary: 'Waiting for QA token', updatedAt: 1200 },
+        }),
+        JSON.stringify({ ...makeTask('req-legacy', 'T-3'), status: 'blocked' }),
+      ].join('\n') + '\n'
+      await writeFile(join(legacyDir, '.workspace-hub', 'tasks.jsonl'), legacyLines, 'utf8')
+
+      const legacyReq = makeReq('req-legacy', legacyDir)
+      const migrated = await taskStore.listTasks(legacyReq)
+      expect(migrated.find(t => t.id === 'T-1')?.status).toBe('done')
+      expect(migrated.find(t => t.id === 'T-2')).toMatchObject({
+        status: 'pending',
+        blockedReason: 'Waiting for QA token',
+      })
+      expect(migrated.find(t => t.id === 'T-3')).toMatchObject({
+        status: 'pending',
+        blockedReason: '(migrated)',
+      })
     })
   })
 

@@ -57,7 +57,6 @@ function createFakeStores(options: {
     pending: 2,
     ready: 1,
     inProgress: 1,
-    inReview: 0,
     done: 1,
     blocked: 1,
     canceled: 0,
@@ -195,7 +194,6 @@ function createFakeStores(options: {
             pending: 0,
             ready: 0,
             inProgress: 0,
-            inReview: 0,
             done: 0,
             blocked: 0,
             canceled: 0,
@@ -216,42 +214,58 @@ describe('V2 prompt-hook: 4-role dynamic context & namingRule injection', () => 
     const deps = createFakeStores()
 
     const mainline = resolveSessionMainlineContext(deps, { session: { id: 's_disc' } })
-    expect(mainline).toContain('面板讨论会话主线')
+    expect(mainline).toContain('面板讨论会话')
     expect(mainline).toContain('panel_overview')
     expect(mainline).toContain('requirement_create')
     expect(mainline).toContain('task_upsert')
-    expect(mainline).toContain('严禁直接修改业务代码')
+    expect(mainline).toContain('不要在本会话修改业务代码')
 
     const naming = resolveNamingRuleContext(deps.registry, { session: { id: 's_disc' } })
-    expect(naming).toContain('面板立项与命名规则')
+    expect(naming).toContain('面板命名与立项约定')
     expect(naming).toContain('{{YYYY-MM-DD}}-<module>-<slug>')
   })
 
-  it('renders requirement coordinator mainline with compact cached task DAG counters (no full task body dump)', () => {
+  it('renders requirement coordinator mainline with compact cached task DAG counters, task_dispatch guidance, and advisory stage suggestions (S-3 + S-4)', () => {
     const deps = createFakeStores()
 
     const mainline = resolveSessionMainlineContext(deps, { session: { id: 's_coord' } })
-    expect(mainline).toContain('需求统筹会话主线')
+    expect(mainline).toContain('需求统筹会话')
     expect(mainline).toContain('Alert Subscription V2')
-    expect(mainline).toContain('总计 5')
-    expect(mainline).toContain('Ready 1')
+    expect(mainline).toContain('共 5 个')
+    expect(mainline).toContain('可开始 1')
     expect(mainline).toContain('进行中 1')
-    expect(mainline).toContain('阻塞 1')
+    expect(mainline).toContain('卡住 1')
     expect(mainline).toContain('已完成 1')
     expect(mainline).toContain('feat/alert-v2')
+    expect(mainline).toContain('task_dispatch')
     // Must stay compact and never dump individual task long descriptions into coordinator prompt.
     expect(mainline).not.toContain('Handle PKCE exchange and persist refresh token securely.')
 
+    // Advisory stage suggestion when all non-canceled tasks are done.
+    const allDoneDeps = createFakeStores({
+      summary: {
+        total: 3,
+        pending: 0,
+        ready: 0,
+        inProgress: 0,
+        done: 2,
+        blocked: 0,
+        canceled: 1,
+      },
+    })
+    const allDoneMainline = resolveSessionMainlineContext(allDoneDeps, { session: { id: 's_coord' } })
+    expect(allDoneMainline).toContain('in_review')
+
     const naming = resolveNamingRuleContext(deps.registry, { session: { id: 's_coord' } })
-    expect(naming).toContain('面板命名规则参考')
+    expect(naming).toContain('面板命名与立项约定')
     expect(naming).toContain('{{YYYY-MM-DD}}-<module>-<slug>')
   })
 
-  it('renders project-focus contract with bound WorkTask details, unfinished criteria, writeScopes, and task_handoff rule', () => {
+  it('renders project-focus contract with bound WorkTask details, unfinished criteria, writeScopes, task_claim, and task_handoff rule', () => {
     const deps = createFakeStores()
 
     const withTask = resolveSessionMainlineContext(deps, { session: { id: 's_focus' } })
-    expect(withTask).toContain('项目聚焦契约')
+    expect(withTask).toContain('项目会话')
     expect(withTask).toContain('Alert Subscription V2')
     expect(withTask).toContain('/panels/weather/2026-12-31-alert-v2')
     expect(withTask).toContain('weather-web')
@@ -264,11 +278,13 @@ describe('V2 prompt-hook: 4-role dynamic context & namingRule injection', () => 
     // Already completed criterion [0] should not appear under unfinished criteria.
     expect(withTask).not.toContain('[0] Exchange authorization code')
     expect(withTask).toContain('src/auth/callback.ts')
+    expect(withTask).toContain('task_claim')
     expect(withTask).toContain('task_handoff')
 
     const withoutTask = resolveSessionMainlineContext(deps, { session: { id: 's_focus_no_task' } })
-    expect(withoutTask).toContain('项目聚焦契约')
+    expect(withoutTask).toContain('项目会话')
     expect(withoutTask).toContain('weather-api')
+    expect(withoutTask).toContain('task_claim')
     expect(withoutTask).toContain('task_handoff')
 
     // Naming rule is never injected into project-focus sessions.
@@ -279,7 +295,7 @@ describe('V2 prompt-hook: 4-role dynamic context & namingRule injection', () => 
     const deps = createFakeStores()
 
     const derivedWithTask = resolveSessionMainlineContext(deps, { session: { id: 's_derived_task' } })
-    expect(derivedWithTask).toContain('派生任务契约')
+    expect(derivedWithTask).toContain('需求子会话')
     expect(derivedWithTask).toContain('req_1')
     expect(derivedWithTask).toContain('/panels/weather/2026-12-31-alert-v2')
     expect(derivedWithTask).toContain('weather-web')
@@ -287,12 +303,14 @@ describe('V2 prompt-hook: 4-role dynamic context & namingRule injection', () => 
     expect(derivedWithTask).toContain('Implement OAuth callback handler')
     expect(derivedWithTask).toContain('[1] Reject mismatched state parameter with 400')
     expect(derivedWithTask).toContain('src/auth/callback.ts')
+    expect(derivedWithTask).toContain('task_claim')
     expect(derivedWithTask).toContain('task_handoff')
 
     const derivedPlain = resolveSessionMainlineContext(deps, { session: { id: 's_derived_plain' } })
-    expect(derivedPlain).toContain('派生任务契约')
+    expect(derivedPlain).toContain('需求子会话')
     expect(derivedPlain).toContain('Alert Subscription V2')
     expect(derivedPlain).toContain('/panels/weather/2026-12-31-alert-v2')
+    expect(derivedPlain).toContain('task_claim')
     expect(derivedPlain).toContain('task_handoff')
     expect(derivedPlain).not.toContain('Implement OAuth callback handler')
 
@@ -348,7 +366,7 @@ describe('V2 prompt-hook: 4-role dynamic context & namingRule injection', () => 
 
     deps.setNamingRule('   ')
     expect(registered[1]!.text({ session: { id: 's_disc' } })).toBe('')
-    expect(registered[0]!.text({ session: { id: 's_disc' } })).toContain('面板讨论会话主线')
+    expect(registered[0]!.text({ session: { id: 's_disc' } })).toContain('面板讨论会话')
 
     dispose()
     expect(disposedNames).toEqual([NAMING_RULE_CONTEXT_NAME, SESSION_MAINLINE_CONTEXT_NAME])

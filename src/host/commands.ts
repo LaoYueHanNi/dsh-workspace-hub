@@ -23,13 +23,16 @@ function formatCommandError(error: unknown): DshCommandResultLike {
 
 function formatTaskLine(task: WorkTaskView): string {
   const scopeWarn = task.writeScopeWarnings.length > 0
-    ? ` [写作用域重叠: ${task.writeScopeWarnings.map(w => `${w.taskId}:${w.scope}`).join(', ')}]`
+    ? ` [改动范围重叠: ${task.writeScopeWarnings.map(w => `${w.taskId}:${w.scope}`).join(', ')}]`
     : ''
   const proj = task.projectId !== undefined ? ` (${task.projectId})` : ''
   const blockers = task.unresolvedBlockers.length > 0
-    ? ` [等待: ${task.unresolvedBlockers.join(', ')}]`
+    ? ` [等 ${task.unresolvedBlockers.join(', ')} 完成]`
     : ''
-  return `- ${task.id} ${task.title}${proj} [rev ${task.revision}]${blockers}${scopeWarn}`
+  const stuck = task.blockedReason !== undefined && task.blockedReason.trim() !== ''
+    ? ` [卡住: ${task.blockedReason.trim()}]`
+    : ''
+  return `- ${task.id} ${task.title}${proj} [rev ${task.revision}]${blockers}${stuck}${scopeWarn}`
 }
 
 /**
@@ -74,26 +77,26 @@ export async function handleHubCommand(
       const collisions = snap.repoCollisions.filter(c => c.requirementIds.some(id => panelReqIds.has(id)))
 
       const lines: string[] = [
-        `## Workspace Hub · 产品面板「${panel.name}」`,
-        `- 面板根目录：${panel.panelRoot}`,
-        `- 预注册项目：${panel.projects.length} 个｜进行中 WIP：${inProgressCount}${panel.wipLimit > 0 ? `/${panel.wipLimit}` : '（无上限）'}`,
+        `## Workspace Hub · 面板「${panel.name}」`,
+        `- 面板目录：${panel.panelRoot}`,
+        `- 项目：${panel.projects.length} 个｜同时开发：${inProgressCount}${panel.wipLimit > 0 ? `/${panel.wipLimit}` : '（无上限）'}`,
       ]
 
       if (collisions.length > 0) {
-        lines.push('', '### 跨需求主仓碰撞告警')
+        lines.push('', '### 仓库冲突')
         for (const col of collisions) {
-          lines.push(`- ⚠ ${col.projectName} (${col.repoPath}) 被多个需求同时直挂：${col.requirementIds.join(', ')}（建议开启 Worktree）`)
+          lines.push(`- ⚠ ${col.projectName} (${col.repoPath}) 正被多个需求直接修改：${col.requirementIds.join(', ')}（建议开 Worktree）`)
         }
       }
 
       lines.push('', `### 活跃需求（${activeReqs.length}）`)
       if (activeReqs.length === 0) {
-        lines.push('- 暂无活跃需求，可在本讨论会话收敛后调用 `requirement_create` 立项。')
+        lines.push('- 还没有活跃需求，讨论清楚后可调用 `requirement_create` 创建。')
       } else {
         for (const req of activeReqs) {
           const summary = snap.taskSummaries[req.id]
           const taskBadge = summary !== undefined && summary.total > 0
-            ? `｜任务 ${summary.done}/${summary.total}（Ready ${summary.ready}）`
+            ? `｜任务 ${summary.done}/${summary.total}（可开始 ${summary.ready}）`
             : ''
           lines.push(`- [${req.status}] ${req.title} (${req.id})${taskBadge}`)
         }
@@ -142,13 +145,13 @@ export async function handleHubCommand(
 
     lines.push(
       '',
-      `### 任务进度（总计 ${summary.total}｜Ready ${summary.ready}｜进行中 ${summary.inProgress}｜待验收 ${summary.inReview}｜阻塞 ${summary.blocked}｜已完成 ${summary.done}）`,
+      `### 任务进度（共 ${summary.total} 个｜可开始 ${summary.ready}｜进行中 ${summary.inProgress}｜卡住 ${summary.blocked}｜已完成 ${summary.done}）`,
     )
 
     if (readySummary.readyTasks.length === 0) {
-      lines.push('- 当前暂无 Ready 任务。')
+      lines.push('- 当前没有可开始的任务。')
     } else {
-      lines.push('Ready 任务：')
+      lines.push('可开始的任务：')
       for (const task of readySummary.readyTasks) {
         lines.push(formatTaskLine(task))
       }
@@ -198,16 +201,16 @@ export async function handleTaskCommand(
 
       const lines: string[] = [
         `## 任务清单（需求 ${requirementId}${projectId !== undefined ? ` · 项目 ${projectId}` : ''}）`,
-        `总计 ${summary.total}｜Ready ${summary.ready}｜进行中 ${summary.inProgress}｜待验收 ${summary.inReview}｜阻塞 ${summary.blocked}｜已完成 ${summary.done}`,
+        `共 ${summary.total} 个｜可开始 ${summary.ready}｜进行中 ${summary.inProgress}｜卡住 ${summary.blocked}｜已完成 ${summary.done}`,
       ]
 
       if (readySummary.readyTasks.length > 0) {
-        lines.push('', '### Ready')
+        lines.push('', '### 可开始')
         for (const task of readySummary.readyTasks) {
           lines.push(formatTaskLine(task))
         }
       } else {
-        lines.push('', '### Ready', '- 暂无就绪任务')
+        lines.push('', '### 可开始', '- 还没有可开始的任务')
       }
 
       if (readySummary.inProgressTasks.length > 0) {
@@ -218,7 +221,7 @@ export async function handleTaskCommand(
       }
 
       if (readySummary.blockedTasks.length > 0) {
-        lines.push('', '### 阻塞中')
+        lines.push('', '### 卡住了 / 等依赖')
         for (const task of readySummary.blockedTasks) {
           lines.push(formatTaskLine(task))
         }
@@ -257,15 +260,15 @@ export async function handleTaskCommand(
 
       const lines: string[] = [
         `已完成任务 ${result.task.id}（${result.task.title}）。`,
-        `回执摘要：${summaryText}`,
+        `完成说明：${summaryText}`,
       ]
       if (result.newlyReadyTasks.length > 0) {
-        lines.push('', `本次新解锁 ${result.newlyReadyTasks.length} 个 Ready 任务：`)
+        lines.push('', `新解锁 ${result.newlyReadyTasks.length} 个可开始的任务：`)
         for (const nextTask of result.newlyReadyTasks) {
           lines.push(formatTaskLine(nextTask))
         }
       } else {
-        lines.push('当前没有新增解锁的下游 Ready 任务。')
+        lines.push('没有新解锁的下游任务。')
       }
 
       return { kind: 'success', text: lines.join('\n') }
@@ -296,12 +299,12 @@ export async function handleTaskCommand(
         ?? result.tasks[result.tasks.length - 1]
 
       const detail = created !== undefined
-        ? `${created.id} — ${created.title}${created.ready ? '（Ready）' : `（${created.status}）`}`
+        ? `${created.id} — ${created.title}${created.ready ? '（可开始）' : `（${created.status}）`}`
         : title
 
       return {
         kind: 'success',
-        text: `已新增任务：${detail}（当前总计 ${result.summary.total} 个任务，Ready ${result.summary.ready}）。`,
+        text: `已新增任务：${detail}（共 ${result.summary.total} 个任务，可开始 ${result.summary.ready} 个）。`,
       }
     }
 

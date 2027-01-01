@@ -47,15 +47,12 @@ const priorityLevelSchema = z.union([
 const workTaskStatusSchema = z.union([
   z.const('pending'),
   z.const('in_progress'),
-  z.const('in_review'),
   z.const('done'),
-  z.const('blocked'),
   z.const('canceled'),
 ]).required()
 
 const handoffStatusSchema = z.union([
   z.const('done'),
-  z.const('in_review'),
   z.const('blocked'),
 ]).required()
 
@@ -111,6 +108,7 @@ const createWorkTaskSchema = z.object({
   blockedBy: z.array(z.string()),
   writeScopes: z.array(z.string()),
   acceptanceCriteria: z.array(acceptanceCriterionSchema),
+  blockedReason: z.string(),
 })
 
 const upsertWorkTaskItemSchema = z.object({
@@ -124,6 +122,7 @@ const upsertWorkTaskItemSchema = z.object({
   blockedBy: z.array(z.string()),
   writeScopes: z.array(z.string()),
   acceptanceCriteria: z.array(acceptanceCriterionSchema),
+  blockedReason: z.union([z.string(), z.const(null)]),
 })
 
 /**
@@ -165,7 +164,7 @@ export const RPC_PAYLOAD_SCHEMAS: Readonly<Record<HubRpcAction, unknown>> = {
     dirMode: dirModeSchema,
     dirName: z.string(),
     existingDirPath: z.string(),
-    projectIds: z.array(z.string()).required(),
+    projectIds: z.array(z.string()),
     enableWorktree: z.boolean(),
     branchName: z.string(),
     baseBranches: z.dict(z.string()),
@@ -222,6 +221,7 @@ export const RPC_PAYLOAD_SCHEMAS: Readonly<Record<HubRpcAction, unknown>> = {
     taskIds: z.array(z.string()).required(),
     autoPrompt: z.boolean().required(),
     customPromptPrefix: z.string(),
+    reassign: z.boolean(),
   }),
   'session.create': z.object({
     requirementId: z.string().required(),
@@ -443,6 +443,7 @@ function parseCreateWorkTaskInput(value: unknown, path: readonly PathSegment[]):
   const acceptanceCriteria = parseOptional(rec, 'acceptanceCriteria', path, (v, p) =>
     parseArray(v, p, parseAcceptanceCriterion),
   )
+  const blockedReason = parseOptional(rec, 'blockedReason', path, parseString)
 
   return {
     ...(id !== undefined ? { id } : {}),
@@ -454,6 +455,7 @@ function parseCreateWorkTaskInput(value: unknown, path: readonly PathSegment[]):
     ...(blockedBy !== undefined ? { blockedBy } : {}),
     ...(writeScopes !== undefined ? { writeScopes } : {}),
     ...(acceptanceCriteria !== undefined ? { acceptanceCriteria } : {}),
+    ...(blockedReason !== undefined ? { blockedReason } : {}),
   }
 }
 
@@ -473,6 +475,7 @@ function parseUpsertWorkTaskItem(value: unknown, path: readonly PathSegment[]): 
   const acceptanceCriteria = parseOptional(rec, 'acceptanceCriteria', path, (v, p) =>
     parseArray(v, p, parseAcceptanceCriterion),
   )
+  const blockedReason = parseOptionalNullable(rec, 'blockedReason', path, parseString)
 
   if (id === undefined && title === undefined) {
     fail([...path, 'title'], 'title is required when creating a new task without id')
@@ -489,6 +492,7 @@ function parseUpsertWorkTaskItem(value: unknown, path: readonly PathSegment[]): 
     ...(blockedBy !== undefined ? { blockedBy } : {}),
     ...(writeScopes !== undefined ? { writeScopes } : {}),
     ...(acceptanceCriteria !== undefined ? { acceptanceCriteria } : {}),
+    ...(blockedReason.present ? { blockedReason: blockedReason.value } : {}),
   }
 }
 
@@ -568,7 +572,7 @@ const PAYLOAD_VALIDATORS: { [A in HubRpcAction]: PayloadValidator<A> } = {
     )
     const dirName = parseOptional(rec, 'dirName', path, parseString)
     const existingDirPath = parseOptional(rec, 'existingDirPath', path, parseString)
-    const projectIds = parseArray(rec.projectIds, [...path, 'projectIds'], parseNonEmptyString)
+    const projectIds = parseOptional(rec, 'projectIds', path, (v, p) => parseArray(v, p, parseNonEmptyString)) ?? []
     const enableWorktree = parseOptional(rec, 'enableWorktree', path, parseBoolean)
     const branchName = parseOptional(rec, 'branchName', path, parseString)
     const baseBranches = parseOptional(rec, 'baseBranches', path, parseStringDict)
@@ -688,7 +692,7 @@ const PAYLOAD_VALIDATORS: { [A in HubRpcAction]: PayloadValidator<A> } = {
     const requirementId = parseNonEmptyString(rec.requirementId, [...path, 'requirementId'])
     const taskId = parseNonEmptyString(rec.taskId, [...path, 'taskId'])
     const expectedRevision = parseOptional(rec, 'expectedRevision', path, parseNatural)
-    const status = parseEnum<'done' | 'in_review' | 'blocked'>(handoffStatusSchema, rec.status, [...path, 'status'])
+    const status = parseEnum<'done' | 'blocked'>(handoffStatusSchema, rec.status, [...path, 'status'])
     const summary = parseNonEmptyString(rec.summary, [...path, 'summary'])
     const verification = parseOptional(rec, 'verification', path, parseString)
     const artifacts = parseOptional(rec, 'artifacts', path, (v, p) => parseArray(v, p, parseNonEmptyString))
@@ -714,11 +718,13 @@ const PAYLOAD_VALIDATORS: { [A in HubRpcAction]: PayloadValidator<A> } = {
     const taskIds = parseArray(rec.taskIds, [...path, 'taskIds'], parseNonEmptyString, { nonEmpty: true })
     const autoPrompt = parseBoolean(rec.autoPrompt, [...path, 'autoPrompt'])
     const customPromptPrefix = parseOptional(rec, 'customPromptPrefix', path, parseString)
+    const reassign = parseOptional(rec, 'reassign', path, parseBoolean)
     return {
       requirementId,
       taskIds,
       autoPrompt,
       ...(customPromptPrefix !== undefined ? { customPromptPrefix } : {}),
+      ...(reassign !== undefined ? { reassign } : {}),
     }
   },
 
@@ -913,10 +919,13 @@ export function validateRpcRequest(raw: unknown): HubRpcRequest {
     return { action, payload } as HubRpcRequest
   } catch (error: unknown) {
     if (z.ValidationError.is(error)) {
-      const errPath = error.options?.path ?? ['payload']
+      const errPath = (error.options?.path ?? ['payload']).map(seg => String(seg))
+      const fieldSegments = errPath[0] === 'payload' ? errPath.slice(1) : errPath
+      const field = fieldSegments.length > 0 ? fieldSegments.join('.') : undefined
       throw new HubDomainError('bad-request', 400, `Invalid RPC payload for "${action}": ${error.message}`, {
         action,
-        path: errPath.map(seg => String(seg)),
+        path: errPath,
+        ...(field !== undefined ? { field } : {}),
       })
     }
     if (error instanceof HubDomainError) throw error

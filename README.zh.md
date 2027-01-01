@@ -5,49 +5,48 @@
 <h1 align="center">@laoyuehanni/dsh-workspace-hub</h1>
 
 <p align="center">
-  面向 DeepSeek Harness（dsh）0.4 的多仓库 AI 需求看板与多 Agent 交付指挥中枢。
+  把一个产品的多个仓库放进同一个面板：按需求开工作区、拆任务、让多个 Agent 并行开发，并跟踪进度。
 </p>
 
 <p align="center">
-  <a href="./README.md">English</a> · <a href="./docs/DETAIL.zh.md">详细手册</a> · <a href="./docs/SPEC-V2.md">V2 架构规格书</a> · <a href="./CHANGELOG.md">更新日志</a>
+  <a href="./README.md">English</a> · <a href="./docs/DETAIL.zh.md">使用与开发手册</a> · <a href="./docs/SPEC-V2.md">V2 规格书</a> · <a href="./CHANGELOG.md">更新日志</a>
 </p>
 
-## 概览
+## 解决什么问题
 
-Workspace Hub V2 将多项目管理升级为四层领域模型：`ProductPanel → Requirement → WorkTask DAG → ManagedSession`。在零工作区入侵的前提下预注册几十个本地仓库，按需求懒建 DSH 0.4 多目录工作区，以目录共存的任务 DAG 协调并行 Agent，在工作台与 Chat 对话页之间实现全链路交付追踪，且保持零运行时第三方依赖。
+面向同时维护多个仓库的 DeepSeek Harness（DSH 0.4）开发者。你可以在面板里登记产品涉及的本地仓库（不会自动往 DSH 侧栏建工作区），只在创建具体需求时生成一个包含需求目录和相关仓库的多目录工作区，用任务列表协调多个 Agent 并行开发，并在看板、需求详情与 Chat 页面间同步查看进展。
 
-## 核心能力
+## 主要功能
 
-- **固定 5+1 需求状态机与面板级看板**：需求在 `triage`、`shaping`、`in_progress`、`in_review`、`completed`、`canceled` 间流转，支持看板拖拽流转、WIP 软上限预警（默认 `3`）以及跨需求同主仓碰撞红标提示。
-- **需求驾驶舱与可移植任务 DAG**：需求元信息与任务图共存于 `<reqDir>/.workspace-hub/{manifest.json,tasks.jsonl}`，内置 `revision` CAS 乐观锁、DFS 环校验、`writeScopes` 写作用域重叠预警、结构化 `handoff` 交付回执、单任务与批量 Fan-Out 派发、跨仓交付就绪矩阵、统筹与子会话血缘树，以及公共产物只读预览抽屉。
-- **双模 SVG 拓扑图与活体任务 DAG / 静态 Mermaid 视图**：支持切换需求四层拓扑图与面板级共享仓库冲突图；默认渲染与任务/会话直连的活体任务 DAG 流程图，同时保留零大包原生 SVG 渲染器以预览静态 Mermaid `flowchart` 与 `gantt` 文档。
-- **DSH 0.4 全链路原生融合与平滑降级**：以可选注入接入顶栏 `AttentionBar`（消费 `uiSession:sessionStatus`）、Chat 右侧 `ui-session-panel` 需求侧翼卡（`ChatRequirementCard`）、`sessionPanelActivities` 动态岛、`/hub` 与 `/task` 斜杠命令（`ctx.commands`），以及基于 SSE 的增量实时推送（`GET /api/workspace-hub/events`）与 27 个 Schemastery 强校验 RPC Action（`POST /api/workspace-hub/rpc`）；缺失可选宿主服务时零报错降级。
-- **保守生命周期与安全治理**：多仓开启 Worktree 具备 Saga 失败回滚补偿；清理 Worktree 时支持可选注销临时聚焦工作区并保留全部会话日志；批量归档自动跳过运行中会话，支持一键撤销并还原原置顶状态。
-- **7 个 Agent 工具与 4 角色动态上下文**：提供 `panel_overview`、`requirement_create`、`requirement_update`、`requirement_session_bind`、`task_upsert`、`task_ready`、`task_handoff`，并为 `discussion`、`coordinator`、`project-focus` 与 `derived` 四类角色动态注入 `systemPrompt.context` 契约。
-- **双层混合存储与三件套软联动**：全局索引分片存 `$DSH_HOME/workspace-hub/{registry,sessions,archives}.json`（原子写 + `.bak` 回退），需求任务图存 `<reqDir>/.workspace-hub/{manifest.json,tasks.jsonl}`；零强依赖软联动 `@laoyuehanni/dsh-session-tools` 与 `@laoyuehanni/dsh-git-worktree`。
+- **两级工作台与看板**：顶栏放面板级视图（看板、仓库占用）；点击需求卡片进入需求详情（任务、依赖图、仓库状态、会话、需求文件）。看板支持拖拽和卡片菜单改阶段、同时开发上限提醒（默认 `3`），以及仓库冲突标记。
+- **强约束需求阶段**：支持待整理（`triage`）、方案中（`shaping`）、开发中（`in_progress`）、验收中（`in_review`）、已完成（`completed`）和已取消（`canceled`），按迁移表校验合法目标并给出建议提示。
+- **目录共存的任务存储与防丢保护**：任务存储在 `<需求目录>/.workspace-hub/tasks.jsonl`（4 态：`pending` / `in_progress` / `done` / `canceled`，外加 `blockedReason`）；目录暂时不可访问时拒绝覆盖写入，发现外部修改会自动重新读取，坏行覆盖前会先备份原文件。`<需求目录>/.workspace-hub/manifest.json` 仅作为导出副本。
+- **统一的任务派发与认领**：人与 Agent 共用同一套派发和认领逻辑，自动校验任务是否可开始、防止并发覆盖，并支持单批部分失败明细回报。
+- **9 个 Agent 工具与 4 类会话指引**：提供 `panel_overview`、`requirement_create`、`requirement_update`、`requirement_session_bind`、`task_upsert`、`task_ready`、`task_dispatch`、`task_claim`、`task_handoff`，并为讨论、统筹、项目、子会话注入对应指引和命名约定。
+- **实时同步与 DSH 扩展联动**：支持 SSE 实时更新、顶栏「需要关注」（读取宿主 `uiSession:sessionStatus`）、Chat 侧栏需求卡片、动态岛并行会话提醒，以及 `/hub` 与 `/task` 命令；与 `@laoyuehanni/dsh-git-worktree` 和 `@laoyuehanni/dsh-session-tools` 软联动，未安装时自动降级。
+- **保守的生命周期**：需求完成或取消不会删除本地目录、DSH 工作区或 Worktree；开启 Worktree 失败会自动回滚已新建的目录；归档会话支持 10 秒内撤销。
 
 ## 架构速览
 
-| 维度 | 路径 / 契约 |
+| 组成部分 | 路径 / 接口 |
 |---|---|
-| 全局存储分片 | `$DSH_HOME/workspace-hub/{registry,sessions,archives}.json`（带 `.bak` 备份） |
-| 需求可移植目录 | `<reqDir>/.workspace-hub/{manifest.json,tasks.jsonl}` |
-| RPC 通信通道 | `POST /api/workspace-hub/rpc`（27 个 Schemastery 强校验 Action） |
-| 实时事件流 | `GET /api/workspace-hub/events`（SSE，单调 `rev` 与环形缓冲恢复） |
-| 工作台四大视图 | `KanbanBoardView`、`RequirementCockpit`、`TopologyView`、`PlanDiagramView` |
-| 六个弹窗 | 面板设置、创建需求、任务编辑、批量 Fan-Out、绑定会话、工作树管理 |
+| 全局数据分片 | `$DSH_HOME/workspace-hub/{registry,sessions,archives}.json`（含 `.bak`） |
+| 需求目录数据 | `<需求目录>/.workspace-hub/tasks.jsonl`（任务唯一存储）与 `manifest.json`（导出副本） |
+| RPC 接口 | `POST /api/workspace-hub/rpc`（27 个 Schemastery 校验 Action，返回结构化错误与 `HubWarning[]`） |
+| 实时事件流 | `GET /api/workspace-hub/events`（SSE，单调 `rev` 与断线补发） |
+| 工作台视图 | 看板（`KanbanBoardView`）、仓库占用（`TopologyView`）、需求详情（`RequirementCockpit` 含依赖图/仓库状态/会话/需求文件） |
 | 斜杠命令 | `/hub`、`/task [ready \| done <id> [summary] \| add <title>]` |
-| Agent 工具 | `panel_overview`、`requirement_create`、`requirement_update`、`requirement_session_bind`、`task_upsert`、`task_ready`、`task_handoff` |
+| Agent 工具（9 个） | `panel_overview`、`requirement_create`、`requirement_update`、`requirement_session_bind`、`task_upsert`、`task_ready`、`task_dispatch`、`task_claim`、`task_handoff` |
 
 ## 安装
 
-要求 DeepSeek Harness `^0.4.0-rc.1` 与 Node `>= 22.19`。
+需要 DeepSeek Harness `^0.4.0-rc.1` 和 Node `>= 22.19`。
 
 ```sh
 dsh plugin --profile web add @laoyuehanni/dsh-workspace-hub
 ```
 
-本地源码联动调试：
+本地源码调试：
 
 ```sh
 pnpm install
@@ -63,4 +62,4 @@ pnpm run typecheck && pnpm run check:decisions && pnpm run build:all && pnpm tes
 
 ## 许可证
 
-本项目基于 [MIT License](./LICENSE) 开源。
+基于 [MIT License](./LICENSE) 开源。

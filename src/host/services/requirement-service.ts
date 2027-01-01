@@ -1,10 +1,12 @@
 import { mkdir, stat } from 'node:fs/promises'
+import { join } from 'node:path'
 import type {
   ArchiveSessionsResult,
   CreateRequirementInput,
   CreateWorkTaskInput,
   HubRpcPayloadMap,
   HubRpcResultMap,
+  HubWarning,
   ManagedSessionRecord,
   ProductPanel,
   Requirement,
@@ -26,6 +28,12 @@ import {
   sanitizeDirSegment,
   slugifyBranchName,
 } from '../../shared/naming.ts'
+import {
+  allowedTargets,
+  canTransition,
+  INITIAL_REQUIREMENT_STATUSES,
+  isValidInitialRequirementStatus,
+} from '../../shared/workflow.ts'
 import type {
   AgentsMdSyncLike,
   DshAdapterLike,
@@ -111,9 +119,14 @@ function buildValidatedInitialTasks(
       ...(item.projectId !== undefined ? { projectId: item.projectId } : {}),
       blockedBy: item.blockedBy !== undefined ? [...new Set(item.blockedBy.map(s => s.trim()).filter(Boolean))] : [],
       writeScopes: item.writeScopes !== undefined ? item.writeScopes.map(s => s.trim()).filter(Boolean) : [],
-      acceptanceCriteria: item.acceptanceCriteria !== undefined
-        ? item.acceptanceCriteria.map(c => ({ text: c.text.trim(), done: Boolean(c.done) }))
-        : [],
+      ...(item.acceptanceCriteria !== undefined
+        ? {
+            acceptanceCriteria: item.acceptanceCriteria.map(c => ({ text: c.text.trim(), done: Boolean(c.done) })),
+          }
+        : { acceptanceCriteria: [] }),
+      ...(item.blockedReason !== undefined && item.blockedReason.trim() !== ''
+        ? { blockedReason: item.blockedReason.trim() }
+        : {}),
       sessionIds: [],
       createdAt: 0,
       updatedAt: 0,
@@ -172,16 +185,30 @@ export class RequirementService implements RequirementServiceLike {
   }
 
   async createRequirement(input: CreateRequirementInput): Promise<HubRpcResultMap['requirement.create']> {
-    const warnings: string[] = []
+    const warnings: HubWarning[] = []
     const panel = this.requirePanel(input.panelId)
 
     const title = input.title.trim()
     if (title === '') {
-      throw new HubDomainError('bad-request', 400, 'Requirement title must not be empty')
+      throw new HubDomainError('bad-request', 400, 'Requirement title must not be empty', { field: 'title' })
+    }
+
+    const initialStatus = input.status ?? 'shaping'
+    if (!isValidInitialRequirementStatus(initialStatus)) {
+      throw new HubDomainError(
+        'bad-request',
+        400,
+        `Initial requirement status "${initialStatus}" is not allowed. Allowed: ${INITIAL_REQUIREMENT_STATUSES.join(', ')}`,
+        {
+          field: 'status',
+          status: initialStatus,
+          allowed: [...INITIAL_REQUIREMENT_STATUSES],
+        },
+      )
     }
 
     const projectById = new Map(panel.projects.map(p => [p.id, p]))
-    const uniqueProjectIds = [...new Set(input.projectIds)]
+    const uniqueProjectIds = [...new Set(input.projectIds ?? [])]
     let projects: RequirementProjectRef[] = []
     for (const pid of uniqueProjectIds) {
       const reg = projectById.get(pid)
@@ -190,7 +217,7 @@ export class RequirementService implements RequirementServiceLike {
           'bad-request',
           400,
           `Project "${pid}" does not exist in panel "${panel.name}"`,
-          { panelId: panel.id, projectId: pid },
+          { field: 'projectIds', panelId: panel.id, projectId: pid },
         )
       }
       projects.push({
@@ -213,13 +240,17 @@ export class RequirementService implements RequirementServiceLike {
     if (dirMode === 'existing' || (dirMode === undefined && input.existingDirPath !== undefined && input.existingDirPath.trim() !== '')) {
       const rawExisting = input.existingDirPath?.trim() ?? ''
       if (rawExisting === '') {
-        throw new HubDomainError('bad-request', 400, 'existingDirPath is required when dirMode is "existing"')
+        throw new HubDomainError('bad-request', 400, 'existingDirPath is required when dirMode is "existing"', {
+          field: 'existingDirPath',
+        })
       }
       dirPath = normalizePath(rawExisting)
     } else if (dirMode === 'custom' || (dirMode === undefined && input.dirName !== undefined && input.dirName.trim() !== '')) {
       const rawName = input.dirName?.trim() ?? ''
       if (rawName === '') {
-        throw new HubDomainError('bad-request', 400, 'dirName is required when dirMode is "custom"')
+        throw new HubDomainError('bad-request', 400, 'dirName is required when dirMode is "custom"', {
+          field: 'dirName',
+        })
       }
       const segment = sanitizeDirSegment(rawName, 'req')
       dirPath = normalizePath(resolvePathWithinRoot(panel.panelRoot, segment).absolutePath)
@@ -243,7 +274,10 @@ export class RequirementService implements RequirementServiceLike {
         warnings.push(...enabled.warnings)
         worktreeMode = { enabled: true, defaultBranch: branchName }
       } else {
-        warnings.push('dsh-git-worktree service is unavailable; requirement created with original repository paths.')
+        warnings.push({
+          code: 'worktree-service-unavailable',
+          message: 'dsh-git-worktree service is unavailable; requirement created with original repository paths.',
+        })
       }
     }
 
@@ -259,7 +293,7 @@ export class RequirementService implements RequirementServiceLike {
       panelId: panel.id,
       title,
       ...(input.description !== undefined ? { description: input.description } : {}),
-      status: input.status ?? 'shaping',
+      status: initialStatus,
       ...(input.priority !== undefined ? { priority: input.priority } : {}),
       ...(input.tags !== undefined ? { tags: input.tags } : {}),
       dirPath,
@@ -287,9 +321,13 @@ export class RequirementService implements RequirementServiceLike {
       taskSummary = computeTaskSummary(taskViews)
     }
 
-    const agentsRes = await this.deps.agentsMd.syncRequirementAgentsMd(panel, requirement, w => warnings.push(w))
-    if (agentsRes.status === 'skipped-malformed-markers' && !warnings.includes(agentsRes.warning)) {
-      warnings.push(agentsRes.warning)
+    const agentsRes = await this.deps.agentsMd.syncRequirementAgentsMd(panel, requirement)
+    if (agentsRes.status === 'skipped-malformed-markers') {
+      warnings.push({
+        code: 'agents-md-malformed-markers',
+        params: { path: join(requirement.dirPath, 'AGENTS.md') },
+        message: agentsRes.warning,
+      })
     }
 
     this.publishRequirementChanged(requirement, taskSummary)
@@ -306,27 +344,61 @@ export class RequirementService implements RequirementServiceLike {
   }
 
   async updateRequirement(input: UpdateRequirementInput): Promise<HubRpcResultMap['requirement.update']> {
-    const warnings: string[] = []
+    const warnings: HubWarning[] = []
     const existing = this.requireRequirement(input.requirementId)
     const panel = this.requirePanel(existing.panelId)
+
+    if (input.status !== undefined && input.status !== existing.status) {
+      if (!canTransition(existing.status, input.status)) {
+        const allowed = allowedTargets(existing.status)
+        throw new HubDomainError(
+          'requirement-invalid-transition',
+          409,
+          `Cannot move from ${existing.status} to ${input.status}. Allowed: ${allowed.join(', ')}`,
+          {
+            requirementId: existing.id,
+            from: existing.status,
+            to: input.status,
+            allowed: [...allowed],
+          },
+        )
+      }
+    }
 
     let trimmedTitle: string | undefined
     if (input.title !== undefined) {
       trimmedTitle = input.title.trim()
       if (trimmedTitle === '') {
-        throw new HubDomainError('bad-request', 400, 'Requirement title must not be empty')
+        throw new HubDomainError('bad-request', 400, 'Requirement title must not be empty', { field: 'title' })
       }
     }
 
     let projects = [...existing.projects]
     let projectsChanged = false
+    const removedProjects: RequirementProjectRef[] = []
 
     if (input.removeProjectIds !== undefined && input.removeProjectIds.length > 0) {
       const removeSet = new Set(input.removeProjectIds)
-      const filtered = projects.filter(p => !removeSet.has(p.projectId))
-      if (filtered.length !== projects.length) {
+      const filtered: RequirementProjectRef[] = []
+      for (const proj of projects) {
+        if (removeSet.has(proj.projectId)) {
+          removedProjects.push(proj)
+        } else {
+          filtered.push(proj)
+        }
+      }
+      if (removedProjects.length > 0) {
         projects = filtered
         projectsChanged = true
+        for (const removed of removedProjects) {
+          if (removed.worktree?.createdByHub === true) {
+            warnings.push({
+              code: 'worktree-removed-project-leftover',
+              params: { projectName: removed.nameSnapshot, worktreePath: removed.worktree.path },
+              message: `Project "${removed.nameSnapshot}" still has a Hub-created worktree at "${removed.worktree.path}" that was not removed.`,
+            })
+          }
+        }
       }
     }
 
@@ -342,7 +414,7 @@ export class RequirementService implements RequirementServiceLike {
             'bad-request',
             400,
             `Project "${pid}" does not exist in panel "${panel.name}"`,
-            { panelId: panel.id, projectId: pid },
+            { field: 'addProjectIds', panelId: panel.id, projectId: pid },
           )
         }
         added.push({
@@ -383,11 +455,12 @@ export class RequirementService implements RequirementServiceLike {
             'bad-request',
             400,
             `Plan artifact "${ref.relativePath}" does not exist inside "${existing.dirPath}"`,
-            { relativePath: ref.relativePath },
+            { field: 'planArtifacts', relativePath: ref.relativePath },
           )
         }
         if (!fileStat.isFile()) {
           throw new HubDomainError('bad-request', 400, `Plan artifact "${ref.relativePath}" is not a file`, {
+            field: 'planArtifacts',
             relativePath: ref.relativePath,
           })
         }
@@ -419,17 +492,77 @@ export class RequirementService implements RequirementServiceLike {
       ...(validatedArtifacts !== undefined ? { planArtifacts: validatedArtifacts } : {}),
     })
 
+    // M-3: clean dangling projectId references on requirement sessions & tasks when projects are removed.
+    if (removedProjects.length > 0) {
+      const removedIds = new Set(removedProjects.map(p => p.projectId))
+      const snap = this.deps.registry.getSnapshot()
+      for (const session of Object.values(snap.sessions)) {
+        if (
+          session.scope === 'requirement'
+          && session.requirementId === requirement.id
+          && session.projectId !== undefined
+          && removedIds.has(session.projectId)
+        ) {
+          const updatedSession = await this.deps.registry.updateSession(session.sessionId, {
+            projectId: null,
+            ...(session.role === 'project-focus' ? { role: 'coordinator' } : {}),
+          })
+          if (updatedSession !== undefined) {
+            this.deps.eventBus.publish({ kind: 'session.changed', record: updatedSession })
+          }
+        }
+      }
+
+      try {
+        const { result: cleanedTasks, tasks: persistedTasks } = await this.deps.taskStore.mutateTasks(
+          requirement,
+          (list, now) => {
+            let changed = false
+            for (const task of list) {
+              if (task.projectId !== undefined && removedIds.has(task.projectId)) {
+                delete task.projectId
+                task.revision += 1
+                task.updatedAt = now
+                changed = true
+              }
+            }
+            return changed
+          },
+        )
+        if (cleanedTasks) {
+          const views = computeTaskViews(persistedTasks)
+          const summary = computeTaskSummary(views)
+          this.deps.eventBus.publish({
+            kind: 'tasks.changed',
+            requirementId: requirement.id,
+            tasks: views,
+            summary,
+          })
+        }
+      } catch {
+        // Do not block requirement metadata update if tasks directory is currently unavailable.
+      }
+    }
+
     try {
       await this.deps.taskStore.syncManifest(requirement)
     } catch (error: unknown) {
-      warnings.push(`Failed to sync requirement manifest.json: ${String(error)}`)
+      warnings.push({
+        code: 'manifest-sync-failed',
+        params: { path: join(requirement.dirPath, '.workspace-hub', 'manifest.json') },
+        message: `Failed to sync requirement manifest.json: ${String(error)}`,
+      })
     }
 
-    // Slim AGENTS.md invariant: only rewrite <reqDir>/AGENTS.md on stable topology changes (never status-only edits).
-    if (trimmedTitle !== undefined || projectsChanged) {
-      const agentsRes = await this.deps.agentsMd.syncRequirementAgentsMd(panel, requirement, w => warnings.push(w))
-      if (agentsRes.status === 'skipped-malformed-markers' && !warnings.includes(agentsRes.warning)) {
-        warnings.push(agentsRes.warning)
+    // Slim AGENTS.md invariant: rewrite <reqDir>/AGENTS.md on title, description, or project mount changes (never status-only).
+    if (trimmedTitle !== undefined || input.description !== undefined || projectsChanged) {
+      const agentsRes = await this.deps.agentsMd.syncRequirementAgentsMd(panel, requirement)
+      if (agentsRes.status === 'skipped-malformed-markers') {
+        warnings.push({
+          code: 'agents-md-malformed-markers',
+          params: { path: join(requirement.dirPath, 'AGENTS.md') },
+          message: agentsRes.warning,
+        })
       }
     }
 
@@ -486,7 +619,7 @@ export class RequirementService implements RequirementServiceLike {
 
   async createSession(
     input: HubRpcPayloadMap['session.create'],
-    options: { reuseBlankDraft?: boolean } = {},
+    options: { reuseBlankDraft?: boolean; publishTaskEvent?: boolean } = {},
   ): Promise<HubRpcResultMap['session.create']> {
     let req = this.requireRequirement(input.requirementId)
 
@@ -604,7 +737,7 @@ export class RequirementService implements RequirementServiceLike {
           })
         }
         if (input.taskId !== undefined) {
-          await this.linkSessionToTask(req, input.taskId, reusable.sessionId)
+          await this.linkSessionToTask(req, input.taskId, reusable.sessionId, options.publishTaskEvent !== false)
         }
         return { sessionId: reusable.sessionId, workspaceId: targetWorkspaceId, record }
       }
@@ -628,7 +761,7 @@ export class RequirementService implements RequirementServiceLike {
     })
 
     if (input.taskId !== undefined) {
-      await this.linkSessionToTask(req, input.taskId, created.sessionId)
+      await this.linkSessionToTask(req, input.taskId, created.sessionId, options.publishTaskEvent !== false)
     }
 
     this.deps.eventBus.publish({
@@ -873,7 +1006,7 @@ export class RequirementService implements RequirementServiceLike {
       req.dirPath,
       enabled.projects.map(p => p.mountedPath),
     )
-    const warnings = [...enabled.warnings, ...syncWarnings]
+    const warnings: HubWarning[] = [...enabled.warnings, ...syncWarnings]
 
     const requirement = await this.deps.registry.updateRequirement(req.id, {
       projects: enabled.projects,
@@ -883,12 +1016,20 @@ export class RequirementService implements RequirementServiceLike {
     try {
       await this.deps.taskStore.syncManifest(requirement)
     } catch (error: unknown) {
-      warnings.push(`Failed to sync requirement manifest.json: ${String(error)}`)
+      warnings.push({
+        code: 'manifest-sync-failed',
+        params: { path: join(requirement.dirPath, '.workspace-hub', 'manifest.json') },
+        message: `Failed to sync requirement manifest.json: ${String(error)}`,
+      })
     }
 
-    const agentsRes = await this.deps.agentsMd.syncRequirementAgentsMd(panel, requirement, w => warnings.push(w))
-    if (agentsRes.status === 'skipped-malformed-markers' && !warnings.includes(agentsRes.warning)) {
-      warnings.push(agentsRes.warning)
+    const agentsRes = await this.deps.agentsMd.syncRequirementAgentsMd(panel, requirement)
+    if (agentsRes.status === 'skipped-malformed-markers') {
+      warnings.push({
+        code: 'agents-md-malformed-markers',
+        params: { path: join(requirement.dirPath, 'AGENTS.md') },
+        message: agentsRes.warning,
+      })
     }
 
     this.publishRequirementChanged(requirement)
@@ -907,7 +1048,7 @@ export class RequirementService implements RequirementServiceLike {
       req.dirPath,
       cleaned.projects.map(p => p.mountedPath),
     )
-    const warnings = [...cleaned.warnings, ...syncWarnings]
+    const warnings: HubWarning[] = [...cleaned.warnings, ...syncWarnings]
 
     const deletedFocusWorkspaceIds: string[] = []
     let nextManagedFocusIds: string[] | undefined
@@ -920,7 +1061,11 @@ export class RequirementService implements RequirementServiceLike {
           deletedFocusWorkspaceIds.push(wsId)
         } else if (this.deps.dsh.workspaceRegistry.get(wsId) !== undefined) {
           remaining.push(wsId)
-          warnings.push(`Could not unregister managed project-focus workspace "${wsId}".`)
+          warnings.push({
+            code: 'focus-workspace-unregister-failed',
+            params: { workspaceId: wsId },
+            message: `Could not unregister managed project-focus workspace "${wsId}".`,
+          })
         }
       }
       nextManagedFocusIds = remaining
@@ -935,12 +1080,20 @@ export class RequirementService implements RequirementServiceLike {
     try {
       await this.deps.taskStore.syncManifest(requirement)
     } catch (error: unknown) {
-      warnings.push(`Failed to sync requirement manifest.json: ${String(error)}`)
+      warnings.push({
+        code: 'manifest-sync-failed',
+        params: { path: join(requirement.dirPath, '.workspace-hub', 'manifest.json') },
+        message: `Failed to sync requirement manifest.json: ${String(error)}`,
+      })
     }
 
-    const agentsRes = await this.deps.agentsMd.syncRequirementAgentsMd(panel, requirement, w => warnings.push(w))
-    if (agentsRes.status === 'skipped-malformed-markers' && !warnings.includes(agentsRes.warning)) {
-      warnings.push(agentsRes.warning)
+    const agentsRes = await this.deps.agentsMd.syncRequirementAgentsMd(panel, requirement)
+    if (agentsRes.status === 'skipped-malformed-markers') {
+      warnings.push({
+        code: 'agents-md-malformed-markers',
+        params: { path: join(requirement.dirPath, 'AGENTS.md') },
+        message: agentsRes.warning,
+      })
     }
 
     this.publishRequirementChanged(requirement)
@@ -952,7 +1105,12 @@ export class RequirementService implements RequirementServiceLike {
     }
   }
 
-  private async linkSessionToTask(req: Requirement, taskId: string, sessionId: string): Promise<void> {
+  private async linkSessionToTask(
+    req: Requirement,
+    taskId: string,
+    sessionId: string,
+    publishEvent = true,
+  ): Promise<void> {
     const { result: changed, tasks } = await this.deps.taskStore.mutateTasks(req, (list, now) => {
       const target = list.find(t => t.id === taskId)
       if (target === undefined || target.sessionIds.includes(sessionId)) return false
@@ -961,7 +1119,7 @@ export class RequirementService implements RequirementServiceLike {
       return true
     })
 
-    if (changed) {
+    if (changed && publishEvent) {
       const views = computeTaskViews(tasks)
       const summary = computeTaskSummary(views)
       this.deps.eventBus.publish({

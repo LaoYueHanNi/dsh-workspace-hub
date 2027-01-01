@@ -6,6 +6,7 @@ import type {
 } from './contracts.ts'
 import { createHubError, HubDomainError, isHubDomainError } from './errors.ts'
 import { buildSessionTree, isVisibleSession, type SessionTreeNode } from '../shared/session-tree.ts'
+import { INITIAL_REQUIREMENT_STATUSES } from '../shared/workflow.ts'
 import type {
   CreateWorkTaskInput,
   HubErrorCode,
@@ -41,7 +42,6 @@ const ZERO_TASK_SUMMARY: RequirementTaskSummary = {
   pending: 0,
   ready: 0,
   inProgress: 0,
-  inReview: 0,
   done: 0,
   blocked: 0,
   canceled: 0,
@@ -49,9 +49,17 @@ const ZERO_TASK_SUMMARY: RequirementTaskSummary = {
 
 const ERROR_ACTION_HINTS: Readonly<Partial<Record<HubErrorCode, string>>> = {
   'task-revision-conflict':
-    'Task revision conflict: call `task_ready` or `panel_overview` first to read the latest `revision` before retrying.',
+    'Task revision conflict: call `task_ready` first to read the latest `revision` before retrying.',
   'task-cycle-detected':
     'Task dependency cycle detected: remove the circular `blockedBy` reference and retry.',
+  'task-not-ready':
+    'Task is not ready to start: call `task_ready` to inspect unresolved blockers or blockedReason.',
+  'task-already-claimed':
+    'Task is already claimed by another session: pass `reassign: true` if you intentionally want to reassign it.',
+  'requirement-invalid-transition':
+    'Invalid requirement stage transition: move to one of the allowed target stages listed in the error.',
+  'requirement-dir-unavailable':
+    'Requirement directory or tasks file is currently unavailable; retry after directory access is restored.',
   'session-ownership-conflict':
     'Session is already bound to another requirement or panel discussion: unbind it first before rebinding.',
   'worktree-branch-conflict':
@@ -117,6 +125,21 @@ function serializeSessionTree(nodes: readonly SessionTreeNode[]): Array<Record<s
   }))
 }
 
+function formatCompactTaskForOverview(task: WorkTaskView): Record<string, unknown> {
+  return {
+    id: task.id,
+    revision: task.revision,
+    title: task.title,
+    status: task.status,
+    ...(task.priority !== undefined ? { priority: task.priority } : {}),
+    ...(task.projectId !== undefined ? { projectId: task.projectId } : {}),
+    ready: task.ready,
+    ...(task.ownerSessionId !== undefined ? { ownerSessionId: task.ownerSessionId } : {}),
+    ...(task.blockedReason !== undefined ? { blockedReason: task.blockedReason } : {}),
+    ...(task.writeScopeWarnings.length > 0 ? { writeScopeWarnings: task.writeScopeWarnings } : {}),
+  }
+}
+
 function collectTaskWriteScopeWarnings(
   tasks: readonly WorkTaskView[],
 ): Array<{ taskId: string; title: string; conflictsWith: Array<{ taskId: string; title: string; scope: string }> }> {
@@ -152,14 +175,12 @@ const PRIORITY_LEVEL_ENUM = ['urgent', 'high', 'medium', 'low'] as const
 const WORK_TASK_STATUS_ENUM = [
   'pending',
   'in_progress',
-  'in_review',
   'done',
-  'blocked',
   'canceled',
 ] as const
 
 /**
- * Create the 7 host-independent Workspace Hub V2 Agent tools backed by `HubRuntimeServices`.
+ * Create the 9 host-independent Workspace Hub V2 Agent tools backed by `HubRuntimeServices`.
  * All tools infer default `panelId` / `requirementId` / `taskId` from `exec.agent?.session?.id`.
  */
 export function createAgentTools(services: HubRuntimeServices): ToolDefinition[] {
@@ -185,7 +206,7 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
     name: 'panel_overview',
     host: 'independent',
     description:
-      'Inspect Workspace Hub product panels, pre-registered project pools, 5+1 stage requirements, task counts, cross-requirement main-repo collision warnings, and detailed requirement view (non-blank session tree, task DAG summary, and shared artifacts). Automatically infers panelId/requirementId from the calling session when omitted.',
+      'Inspect Workspace Hub panels, projects, active requirements, task counts, repo collisions, and a compact view of the selected requirement (session tree, task counts, ready/in-progress tasks, plan artifacts). For the full task list, call `task_ready({ includeAll: true })`. Automatically infers panelId/requirementId from the calling session when omitted.',
     parameters: {
       type: 'object',
       properties: {
@@ -297,12 +318,13 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
             runtimeMap: snap.sessionRuntime,
             includeBlank: false,
           })
-          const [taskListing, artifactListing] = await Promise.all([
-            services.tasks.listTasks({ requirementId: selectedReq.id }),
+          const [readySummary, artifactListing] = await Promise.all([
+            services.tasks.getReadySummary(selectedReq.id),
             services.artifacts.listArtifactsAndDiagrams(selectedReq),
           ])
           const reqCollisions = snap.repoCollisions.filter(col => col.requirementIds.includes(selectedReq.id))
 
+          // S-6: keep selectedRequirement compact — return counts + ready & in-progress tasks only.
           selectedRequirement = {
             id: selectedReq.id,
             panelId: selectedReq.panelId,
@@ -317,23 +339,10 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
             projects: selectedReq.projects,
             repoCollisions: reqCollisions,
             sessionTree: serializeSessionTree(sessionTree),
-            taskSummary: taskListing.summary,
-            tasks: taskListing.tasks.map(t => ({
-              id: t.id,
-              revision: t.revision,
-              title: t.title,
-              status: t.status,
-              ...(t.priority !== undefined ? { priority: t.priority } : {}),
-              ...(t.projectId !== undefined ? { projectId: t.projectId } : {}),
-              blockedBy: t.blockedBy,
-              ready: t.ready,
-              unresolvedBlockers: t.unresolvedBlockers,
-              writeScopes: t.writeScopes,
-              writeScopeWarnings: t.writeScopeWarnings,
-              ...(t.ownerSessionId !== undefined ? { ownerSessionId: t.ownerSessionId } : {}),
-              ...(t.handoff !== undefined ? { handoff: t.handoff } : {}),
-            })),
-            artifacts: artifactListing.artifacts.map(a => a.relativePath),
+            taskSummary: readySummary.summary,
+            readyTasks: readySummary.readyTasks.map(formatCompactTaskForOverview),
+            inProgressTasks: readySummary.inProgressTasks.map(formatCompactTaskForOverview),
+            artifactCount: artifactListing.artifacts.length,
             planArtifacts: selectedReq.planArtifacts,
             discoveredDiagrams: artifactListing.diagrams.map(d => ({
               relativePath: d.relativePath,
@@ -371,7 +380,7 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
     name: 'requirement_create',
     host: 'independent',
     description:
-      'Create a new requirement under a Workspace Hub product panel, lazily provisioning a DSH 0.4 multi-directory workspace, syncing AGENTS.md, and optionally creating initial WorkTask DAG items. Infers panelId from the calling session when omitted; status defaults to `shaping`.',
+      'Create a new requirement under a Workspace Hub panel, provisioning a DSH multi-directory workspace, syncing AGENTS.md, and optionally creating initial tasks. Infers panelId from the calling session when omitted; status defaults to `shaping` and must be `triage`, `shaping`, or `in_progress`; projectIds is optional.',
     parameters: {
       type: 'object',
       properties: {
@@ -389,8 +398,8 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
         },
         status: {
           type: 'string',
-          enum: [...REQUIREMENT_STATUS_ENUM],
-          description: 'Initial requirement stage. Defaults to `shaping`.',
+          enum: [...INITIAL_REQUIREMENT_STATUSES],
+          description: 'Initial requirement stage (`triage`, `shaping`, or `in_progress`). Defaults to `shaping`.',
         },
         priority: {
           type: 'string',
@@ -405,7 +414,7 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
         dirMode: {
           type: 'string',
           enum: ['auto', 'custom', 'existing'],
-          description: 'Requirement artifact directory mode (`auto`, `custom`, or `existing`).',
+          description: 'Requirement directory mode (`auto`, `custom`, or `existing`).',
         },
         dirName: {
           type: 'string',
@@ -418,11 +427,11 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
         projectIds: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Registered project IDs from the panel pool to attach to this requirement workspace.',
+          description: 'Optional registered project IDs from the panel to attach to this requirement.',
         },
         enableWorktree: {
           type: 'boolean',
-          description: 'When true and dsh-git-worktree is available, create isolated Git worktrees for Git sub-projects.',
+          description: 'When true and dsh-git-worktree is available, create isolated Git worktrees for Git projects.',
         },
         branchName: {
           type: 'string',
@@ -435,7 +444,7 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
         },
         initialTasks: {
           type: 'array',
-          description: 'Optional initial WorkTask DAG nodes to create alongside the requirement.',
+          description: 'Optional initial tasks to create alongside the requirement.',
           items: {
             type: 'object',
             properties: {
@@ -444,9 +453,10 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
               description: { type: 'string', description: 'Task goal and details.' },
               status: { type: 'string', enum: [...WORK_TASK_STATUS_ENUM] },
               priority: { type: 'string', enum: [...PRIORITY_LEVEL_ENUM] },
-              projectId: { type: 'string', description: 'Optional bound sub-project ID.' },
+              projectId: { type: 'string', description: 'Optional bound project ID.' },
               blockedBy: { type: 'array', items: { type: 'string' } },
               writeScopes: { type: 'array', items: { type: 'string' } },
+              blockedReason: { type: 'string' },
               acceptanceCriteria: {
                 type: 'array',
                 items: {
@@ -465,7 +475,7 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
           },
         },
       },
-      required: ['title', 'projectIds'],
+      required: ['title'],
       additionalProperties: false,
     },
     output: {
@@ -487,7 +497,7 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
           dirMode?: 'auto' | 'custom' | 'existing'
           dirName?: string
           existingDirPath?: string
-          projectIds: string[]
+          projectIds?: string[]
           enableWorktree?: boolean
           branchName?: string
           baseBranches?: Record<string, string>
@@ -520,6 +530,7 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
           ...(task.projectId !== undefined ? { projectId: task.projectId } : {}),
           ...(task.blockedBy !== undefined ? { blockedBy: task.blockedBy } : {}),
           ...(task.writeScopes !== undefined ? { writeScopes: task.writeScopes } : {}),
+          ...(task.blockedReason !== undefined ? { blockedReason: task.blockedReason } : {}),
           ...(task.acceptanceCriteria !== undefined
             ? {
                 acceptanceCriteria: task.acceptanceCriteria.map(c => ({
@@ -534,7 +545,7 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
           panelId,
           title: args.title,
           status: args.status ?? 'shaping',
-          projectIds: args.projectIds,
+          projectIds: args.projectIds ?? [],
           ...(args.description !== undefined ? { description: args.description } : {}),
           ...(args.priority !== undefined ? { priority: args.priority } : {}),
           ...(args.tags !== undefined ? { tags: args.tags } : {}),
@@ -568,7 +579,7 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
             ready: t.ready,
             blockedBy: t.blockedBy,
           })),
-          warnings,
+          warnings: warnings.map(w => w.message),
         }
       })
     },
@@ -579,7 +590,7 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
     name: 'requirement_update',
     host: 'independent',
     description:
-      'Update a requirement title, description (pass null to clear), 5+1 stage status, priority (pass null to clear), tags, incrementally add/remove attached sub-projects, or register static Mermaid planArtifacts. Infers requirementId from the calling session when omitted.',
+      'Update a requirement title, description (pass null to clear), lifecycle stage (enforcing allowed transitions), priority (pass null to clear), tags, attached projects, or static Mermaid planArtifacts. Infers requirementId from the calling session when omitted.',
     parameters: {
       type: 'object',
       properties: {
@@ -595,7 +606,7 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
         status: {
           type: 'string',
           enum: [...REQUIREMENT_STATUS_ENUM],
-          description: '5+1 lifecycle stage (`triage`, `shaping`, `in_progress`, `in_review`, `completed`, `canceled`).',
+          description: 'Target lifecycle stage (`triage`, `shaping`, `in_progress`, `in_review`, `completed`, `canceled`).',
         },
         priority: {
           oneOf: [{ type: 'string', enum: [...PRIORITY_LEVEL_ENUM] }, { type: 'null' }],
@@ -683,7 +694,7 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
             projects: requirement.projects,
             planArtifacts: requirement.planArtifacts,
           },
-          warnings,
+          warnings: warnings.map(w => w.message),
         }
       })
     },
@@ -713,11 +724,11 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
         },
         projectId: {
           oneOf: [{ type: 'string' }, { type: 'null' }],
-          description: 'Optional attached sub-project ID to tag this session, or null to clear the project tag.',
+          description: 'Optional attached project ID to tag this session, or null to clear the project tag.',
         },
         taskId: {
           oneOf: [{ type: 'string' }, { type: 'null' }],
-          description: 'Optional WorkTask ID to bind to this session, or null to clear the task tag.',
+          description: 'Optional task ID to bind to this session, or null to clear the task tag.',
         },
       },
       required: ['sessionId', 'action'],
@@ -764,7 +775,7 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
     name: 'task_upsert',
     host: 'independent',
     description:
-      'Batch create or update requirement WorkTask DAG nodes with CAS optimistic locking (`expectedRevision`) and cycle validation. Returns computed `ready` flags, `unresolvedBlockers`, and `writeScopeWarnings`. Infers requirementId from the calling session when omitted.',
+      'Batch create or update requirement tasks with mandatory CAS optimistic locking (`expectedRevision` required when updating an existing task) and cycle validation. Returns only the modified tasks plus any newly ready downstream tasks. Infers requirementId from the calling session when omitted.',
     parameters: {
       type: 'object',
       properties: {
@@ -774,14 +785,14 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
         },
         items: {
           type: 'array',
-          description: 'Non-empty batch of tasks to create (omit `id`) or update (provide `id` and optional `expectedRevision`).',
+          description: 'Non-empty batch of tasks to create (omit `id`) or update (provide `id` and required `expectedRevision`).',
           items: {
             type: 'object',
             properties: {
               id: { type: 'string', description: 'Existing task ID for update, or explicit short ID for creation.' },
               expectedRevision: {
                 type: 'integer',
-                description: 'Optimistic-lock CAS revision; fails with `task-revision-conflict` if stale.',
+                description: 'Required when updating an existing task; fails with `task-revision-conflict` if stale.',
               },
               title: { type: 'string', description: 'Task title (required when creating a new task).' },
               description: {
@@ -795,7 +806,7 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
               },
               projectId: {
                 oneOf: [{ type: 'string' }, { type: 'null' }],
-                description: 'Bound sub-project ID, or null to clear.',
+                description: 'Bound project ID, or null to clear.',
               },
               blockedBy: {
                 type: 'array',
@@ -806,6 +817,10 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
                 type: 'array',
                 items: { type: 'string' },
                 description: 'Relative path prefixes for multi-session write-scope overlap warnings.',
+              },
+              blockedReason: {
+                oneOf: [{ type: 'string' }, { type: 'null' }],
+                description: 'Optional reason explaining why the task is stuck, or null to clear and unblock.',
               },
               acceptanceCriteria: {
                 type: 'array',
@@ -864,6 +879,7 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
           ...(item.projectId !== undefined ? { projectId: item.projectId } : {}),
           ...(item.blockedBy !== undefined ? { blockedBy: item.blockedBy } : {}),
           ...(item.writeScopes !== undefined ? { writeScopes: item.writeScopes } : {}),
+          ...(item.blockedReason !== undefined ? { blockedReason: item.blockedReason } : {}),
           ...(item.acceptanceCriteria !== undefined
             ? {
                 acceptanceCriteria: item.acceptanceCriteria.map(c => ({
@@ -874,17 +890,21 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
             : {}),
         }))
 
-        const result = await services.tasks.upsertTasks({
-          requirementId,
-          items: normalizedItems,
-        })
+        const result = await services.tasks.upsertTasks(
+          { requirementId, items: normalizedItems },
+          { requireExpectedRevision: true },
+        )
+
+        const changedTasks = result.changedTasks ?? result.tasks
+        const newlyReadyTasks = result.newlyReadyTasks ?? []
 
         return {
           requirementId,
-          tasks: result.tasks,
+          tasks: changedTasks,
+          newlyReadyTasks,
           summary: result.summary,
-          writeScopeWarnings: collectTaskWriteScopeWarnings(result.tasks),
-          warnings: result.warnings,
+          writeScopeWarnings: collectTaskWriteScopeWarnings(changedTasks),
+          warnings: result.warnings.map(w => w.message),
         }
       })
     },
@@ -895,7 +915,7 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
     name: 'task_ready',
     host: 'independent',
     description:
-      'List ready tasks (all prerequisites done), in-progress tasks, blocked tasks, and write-scope overlap warnings for a requirement. Infers requirementId from the calling session when omitted.',
+      'List ready tasks, in-progress tasks, blocked tasks, and write-scope overlap warnings for a requirement. Pass `includeAll: true` to also return all tasks (including done and canceled). Infers requirementId from the calling session when omitted.',
     parameters: {
       type: 'object',
       properties: {
@@ -905,7 +925,11 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
         },
         projectId: {
           type: 'string',
-          description: 'Optional sub-project ID filter.',
+          description: 'Optional project ID filter.',
+        },
+        includeAll: {
+          type: 'boolean',
+          description: 'Include all tasks (including done and canceled) under `allTasks`. Defaults to false.',
         },
       },
       additionalProperties: false,
@@ -922,6 +946,7 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
         const args = (rawArgs ?? {}) as {
           requirementId?: string
           projectId?: string
+          includeAll?: boolean
         }
         const inferred = inferContext(exec)
         const requirementId = args.requirementId ?? inferred.requirementId
@@ -932,7 +957,11 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
           )
         }
 
-        const readySummary = await services.tasks.getReadySummary(requirementId, args.projectId)
+        const readySummary = await services.tasks.getReadySummary(
+          requirementId,
+          args.projectId,
+          args.includeAll === true ? { includeAll: true } : undefined,
+        )
         const writeScopeWarnings = collectTaskWriteScopeWarnings([
           ...readySummary.readyTasks,
           ...readySummary.inProgressTasks,
@@ -946,18 +975,108 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
           readyTasks: readySummary.readyTasks,
           inProgressTasks: readySummary.inProgressTasks,
           blockedTasks: readySummary.blockedTasks,
+          ...(readySummary.allTasks !== undefined ? { allTasks: readySummary.allTasks } : {}),
           writeScopeWarnings,
         }
       })
     },
   }
 
-  // 7. task_handoff (write)
-  const taskHandoffTool: ToolDefinition = {
-    name: 'task_handoff',
+  // 7. task_dispatch (write, S-4)
+  const taskDispatchTool: ToolDefinition = {
+    name: 'task_dispatch',
     host: 'independent',
     description:
-      'Record structured task handoff (`done`, `in_review`, or `blocked`), update completed acceptance criteria indices, and return downstream `newlyReadyTasks` unblocked by this transition. Infers requirementId and taskId from the calling session when omitted.',
+      'Dispatch one or more ready tasks by opening dedicated sessions, claiming each task (`in_progress` + `ownerSessionId`), and sending task instructions. Use this in coordinator sessions instead of `session_create` so task progress and ownership stay synchronized.',
+    parameters: {
+      type: 'object',
+      properties: {
+        requirementId: {
+          type: 'string',
+          description: 'Target requirement ID. Inferred from calling session when omitted.',
+        },
+        taskIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Non-empty list of task IDs to dispatch.',
+        },
+        autoPrompt: {
+          type: 'boolean',
+          description: 'Send task instructions automatically to each created session. Defaults to true.',
+        },
+        customPromptPrefix: {
+          type: 'string',
+          description: 'Optional extra instructions prepended to each dispatched task prompt.',
+        },
+        reassign: {
+          type: 'boolean',
+          description: 'Allow reassigning tasks already claimed by another session. Defaults to false.',
+        },
+      },
+      required: ['taskIds'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: true,
+      },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+    },
+    execute(rawArgs, exec) {
+      return runToolAction(async () => {
+        const args = (rawArgs ?? {}) as {
+          requirementId?: string
+          taskIds: string[]
+          autoPrompt?: boolean
+          customPromptPrefix?: string
+          reassign?: boolean
+        }
+        const inferred = inferContext(exec)
+        const requirementId = args.requirementId ?? inferred.requirementId
+        if (requirementId === undefined) {
+          throw createHubError(
+            'bad-request',
+            'requirementId is required when the calling session is not bound to a requirement',
+          )
+        }
+        if (!Array.isArray(args.taskIds) || args.taskIds.length === 0) {
+          throw createHubError('bad-request', 'taskIds must be a non-empty array')
+        }
+
+        const result = await services.tasks.dispatchTasks({
+          requirementId,
+          taskIds: args.taskIds,
+          autoPrompt: args.autoPrompt ?? true,
+          ...(args.customPromptPrefix !== undefined ? { customPromptPrefix: args.customPromptPrefix } : {}),
+          ...(args.reassign !== undefined ? { reassign: args.reassign } : {}),
+        })
+
+        return {
+          requirementId,
+          dispatched: result.dispatched.map(item => ({
+            taskId: item.taskId,
+            sessionId: item.sessionId,
+            workspaceId: item.workspaceId,
+            prompted: item.prompted,
+          })),
+          failed: result.failed.map(item => ({
+            taskId: item.taskId,
+            code: item.code,
+            message: item.message,
+          })),
+          warnings: result.warnings.map(w => w.message),
+        }
+      })
+    },
+  }
+
+  // 8. task_claim (write, S-4)
+  const taskClaimTool: ToolDefinition = {
+    name: 'task_claim',
+    host: 'independent',
+    description:
+      'Claim a ready task for the calling session, setting its status to `in_progress` and recording this session as `ownerSessionId`. Call this before starting work in a project-focus or derived session. Infers requirementId and taskId from the calling session when omitted.',
     parameters: {
       type: 'object',
       properties: {
@@ -967,20 +1086,99 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
         },
         taskId: {
           type: 'string',
-          description: 'Target WorkTask ID. Inferred from the calling session\'s bound taskId when omitted.',
+          description: 'Target task ID. Inferred from the calling session\'s bound taskId when omitted.',
         },
         expectedRevision: {
           type: 'integer',
-          description: 'Optional optimistic-lock CAS revision; fails with `task-revision-conflict` if stale.',
+          description: 'Optional CAS revision check.',
+        },
+        reassign: {
+          type: 'boolean',
+          description: 'Allow claiming a task already owned by another session. Defaults to false.',
+        },
+      },
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: true,
+      },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+    },
+    execute(rawArgs, exec) {
+      return runToolAction(async () => {
+        const args = (rawArgs ?? {}) as {
+          requirementId?: string
+          taskId?: string
+          expectedRevision?: number
+          reassign?: boolean
+        }
+        const inferred = inferContext(exec)
+        if (inferred.callerSessionId === undefined) {
+          throw createHubError('bad-request', 'task_claim requires an active calling session')
+        }
+        const requirementId = args.requirementId ?? inferred.requirementId
+        if (requirementId === undefined) {
+          throw createHubError(
+            'bad-request',
+            'requirementId is required when the calling session is not bound to a requirement',
+          )
+        }
+        const taskId = args.taskId ?? inferred.taskId
+        if (taskId === undefined) {
+          throw createHubError(
+            'bad-request',
+            'taskId is required when the calling session is not bound to a task',
+          )
+        }
+
+        const result = await services.tasks.claimTask({
+          requirementId,
+          taskId,
+          sessionId: inferred.callerSessionId,
+          ...(args.expectedRevision !== undefined ? { expectedRevision: args.expectedRevision } : {}),
+          ...(args.reassign !== undefined ? { reassign: args.reassign } : {}),
+        })
+
+        return {
+          requirementId,
+          task: result.task,
+          summary: result.summary,
+        }
+      })
+    },
+  }
+
+  // 9. task_handoff (write)
+  const taskHandoffTool: ToolDefinition = {
+    name: 'task_handoff',
+    host: 'independent',
+    description:
+      'Record task completion (`done`) or report that the task is stuck (`blocked`, keeping it `in_progress` with `blockedReason`), update completed acceptance criteria indices, and return newly ready downstream tasks. `expectedRevision` is required when called by a session that is not the task owner. Infers requirementId and taskId from the calling session when omitted.',
+    parameters: {
+      type: 'object',
+      properties: {
+        requirementId: {
+          type: 'string',
+          description: 'Target requirement ID. Inferred from calling session when omitted.',
+        },
+        taskId: {
+          type: 'string',
+          description: 'Target task ID. Inferred from the calling session\'s bound taskId when omitted.',
+        },
+        expectedRevision: {
+          type: 'integer',
+          description: 'CAS revision (required when caller is not the task owner; fails with `task-revision-conflict` if stale).',
         },
         status: {
           type: 'string',
-          enum: ['done', 'in_review', 'blocked'],
-          description: 'Target handoff status (`done`, `in_review`, or `blocked`).',
+          enum: ['done', 'blocked'],
+          description: 'Target outcome (`done` to complete, or `blocked` to record `blockedReason` while staying `in_progress`).',
         },
         summary: {
           type: 'string',
-          description: 'Concise summary of completed work, findings, or blocker details.',
+          description: 'Concise summary of completed work or why the task is stuck.',
         },
         verification: {
           type: 'string',
@@ -989,7 +1187,7 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
         artifacts: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Optional relative paths to produced specs, logs, or modified artifacts.',
+          description: 'Optional relative paths to produced specs, logs, or modified files.',
         },
         completedCriteriaIndices: {
           type: 'array',
@@ -1013,7 +1211,7 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
           requirementId?: string
           taskId?: string
           expectedRevision?: number
-          status: 'done' | 'in_review' | 'blocked'
+          status: 'done' | 'blocked'
           summary: string
           verification?: string
           artifacts?: string[]
@@ -1048,9 +1246,10 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
               ? { completedCriteriaIndices: args.completedCriteriaIndices }
               : {}),
           },
-          inferred.callerSessionId !== undefined
-            ? { callerSessionId: inferred.callerSessionId }
-            : undefined,
+          {
+            ...(inferred.callerSessionId !== undefined ? { callerSessionId: inferred.callerSessionId } : {}),
+            requireRevisionForNonOwner: true,
+          },
         )
       })
     },
@@ -1063,6 +1262,8 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
     requirementSessionBindTool,
     taskUpsertTool,
     taskReadyTool,
+    taskDispatchTool,
+    taskClaimTool,
     taskHandoffTool,
   ]
 }
@@ -1083,7 +1284,7 @@ function disposeHandle(handle: unknown): void {
 }
 
 /**
- * Register all 7 Workspace Hub V2 Agent tools via optional `ctx.inject(['tools'], ...)`.
+ * Register all 9 Workspace Hub V2 Agent tools via optional `ctx.inject(['tools'], ...)`.
  */
 export function registerAgentTools(
   ctx: DshHostContextLike,

@@ -4,7 +4,7 @@
 > **目标宿主**：`@deepseek-ai/dsh ^0.4.0-rc.1`（纯 0.4 架构，`platform: web`，兼顾 Electron Desktop 连接桥）
 > **运行环境**：Node `>= 22.19`，**零运行时第三方依赖**（所有 `@deepseek-ai/*` 为 `import type` 或宿主运行时提供；配置与 RPC 校验使用 `peerDependencies` 中的 `@deepseek-ai/schemastery`）
 > **兼容性策略**：项目处于开发期，V2 采用**彻底清零重写**策略——不背负 V1 `store.json` 迁移壳与旧 RPC 兼容层，直接建立最纯粹的 V2 存储格式、通信协议与组件树；与 `@laoyuehanni/dsh-session-tools`、`@laoyuehanni/dsh-git-worktree` 保持既有 Phase 2 零强依赖软联动契约兼容。
-> **关联提案**：[DR: Workspace Hub V2 架构重构](./decisions/proposed/2026-12-31-workspace-hub-v2-architecture.md)
+> **关联决策**：[DR: Workspace Hub V2 架构重构](./decisions/implemented/2026-12-31-workspace-hub-v2-architecture.md)、[DR: 统一任务派发与认领闭环](./decisions/implemented/2027-01-01-unified-task-dispatch.md)、[DR: 任务状态精简为四态](./decisions/implemented/2027-01-01-work-task-status-simplification.md)
 
 ---
 
@@ -69,27 +69,30 @@ erDiagram
 ```mermaid
 stateDiagram-v2
   [*] --> triage : 讨论初建 / 灵感录入
-  triage --> shaping : 开始方案塑形
-  shaping --> in_progress : 范围与子项目收敛，进入实施
-  in_progress --> in_review : 核心任务完成，进入跨仓联调验收
+  triage --> shaping : 开始方案整理
+  triage --> in_progress : 小需求直接开始开发
+  shaping --> triage : 退回待整理
+  shaping --> in_progress : 范围与项目明确，进入开发
+  in_progress --> shaping : 范围变化，回到方案阶段
+  in_progress --> in_review : 核心任务完成，进入验收
   in_review --> in_progress : 验收打回 / 补充修复
-  in_review --> completed : 验收通过（保守策略：保留工作区与工作树）
-  triage --> canceled : 取消立项
-  shaping --> canceled : 放弃方案
-  in_progress --> canceled : 中止实施
-  in_review --> canceled : 放弃交付
+  in_review --> completed : 验收通过（保留工作区与工作树）
+  triage --> canceled : 取消
+  shaping --> canceled : 取消
+  in_progress --> canceled : 取消
+  in_review --> canceled : 取消
   completed --> in_progress : 重新打开
   canceled --> triage : 重新激活
 ```
 
-| 状态值 | 中文语义 | Kanban 看板列归属 | 显式阶段策略（Explicit Policy） |
-|---|---|---|---|
-| `triage` | 待分拣 | **待塑形（Shaping）** | 新捕获的想法或讨论草案，允许暂不绑定全部子项目 |
-| `shaping` | 方案塑形 | **待塑形（Shaping）** | 消除未知（Shape Up 上坡），明确范围、验收标准、子项目清单与初始 `WorkTask DAG` |
-| `in_progress` | 实施中 | **实施中（In Progress）** | 路径明确（Shape Up 下坡），并行推进各子项目任务；**受面板 `wipLimit` 软上限监控** |
-| `in_review` | 联调验收 | **待验收（In Review）** | 子任务收拢，进行跨仓联调、Diff 检视、测试验证与交付核对 |
-| `completed` | 已完结 | **已完结（Completed，默认折叠）** | 验收通过；保守保留工作区、会话与工作树，按需手动归档/清理 |
-| `canceled` | 已取消 | **已归档/筛选可见** | 中止或放弃；同样遵守保守生命周期，不自动删盘 |
+| 当前阶段 | 中文名称 | 允许迁移的目标阶段 |
+|---|---|---|
+| `triage` | 待整理 | `shaping`、`in_progress`、`canceled` |
+| `shaping` | 方案中 | `triage`、`in_progress`、`canceled` |
+| `in_progress` | 开发中 | `shaping`、`in_review`、`canceled` |
+| `in_review` | 验收中 | `in_progress`、`completed`、`canceled` |
+| `completed` | 已完成 | `in_progress` |
+| `canceled` | 已取消 | `triage` |
 
 > **WIP 软预警策略**：`ProductPanel.wipLimit`（默认 `3`，可设为 `0` 关闭）针对 `in_progress` 列生效。超出阈值时在看板列头高亮提醒，**绝不硬性阻塞**用户或 Agent 操作（遵循 Kanban Method 引导聚焦而非官僚卡死）。
 
@@ -111,9 +114,7 @@ export type PriorityLevel = 'urgent' | 'high' | 'medium' | 'low'
 export type WorkTaskStatus =
   | 'pending'
   | 'in_progress'
-  | 'in_review'
   | 'done'
-  | 'blocked'
   | 'canceled'
 
 export interface ProductPanel {
@@ -294,8 +295,8 @@ $DSH_HOME/workspace-hub/
 
 ```text
 <reqDir>/.workspace-hub/
-├── manifest.json          # 需求元信息副本（id, panelId, title, description, status, priority, tags, projects, worktreeMode, planArtifacts）
-└── tasks.jsonl            # 按行存储的 WorkTask 记录（追加/紧凑快照），Git-Friendly 且便于跨机移植
+├── manifest.json          # 需求元信息导出副本（仅用于导出与备份查阅，插件本身不读取）
+└── tasks.jsonl            # 按行存储的 WorkTask 记录（唯一存储），Git 友好且便于跨机迁移
 ```
 
 - **真相源归属**：
@@ -341,7 +342,7 @@ $DSH_HOME/workspace-hub/
 
 ---
 
-## 5. 多 Agent 编排闭环：4 角色 Prompt + 7 个原子工具 + 半自动 Fan-Out
+## 5. 多 Agent 编排闭环：4 角色 Prompt + 9 个原子工具 + 统一任务派发
 
 ### 5.1 四角色动态上下文注入（`src/host/prompt-hook.ts`）
 
@@ -349,22 +350,24 @@ $DSH_HOME/workspace-hub/
 
 | 会话归属与角色 | 注入内容 | 核心职责约束 |
 |---|---|---|
-| `panel-discussion` | **立项塑形主线** +（非空时）面板 `namingRule` | 收敛目标/边界/验收标准；用 `panel_overview` 查重 → `requirement_create` 建需求 → 可选 `task_upsert` 产出初始任务骨架；不直接改业务代码 |
-| `requirement / coordinator` | **需求统筹主线** + **当前任务 DAG 紧凑摘要**（按 Ready/InProgress/Blocked 计数，不把全量长文灌入）+ 面板 `namingRule` | 维护任务图与依赖，按波次通过 `session_create`/`session_send` 派发子会话并收集回执；推进需求状态至 `in_review` / `completed` |
-| `requirement / project-focus` | **项目聚焦契约**（需求 ID/标题/主目录、唯一附属项目、若绑定 `taskId` 则附带该任务标题/描述/验收条款/`writeScopes`） | 严守单项目边界，跨项目协作交给统筹或派生子会话；完成后必须调用 `task_handoff` 写回结构化结果 |
-| `requirement / derived`（**V2 补齐**） | **轻量派生任务契约头**（所属需求 ID/标题、公共产物目录、如绑定 `taskId` 则含任务目标与验收条款及 `writeScopes`、汇报规范） | 彻底消除 V1 派生子会话缺乏范围感与不知道如何向需求回写成果的问题 |
+| `panel-discussion` | 讨论会话指引 +（非空时）面板 `namingRule` | 收敛目标、范围与验收标准；用 `panel_overview` 查重 → `requirement_create` 建需求 → 可选 `task_upsert` 产出初始任务；不直接改业务代码 |
+| `requirement / coordinator` | 需求统筹指引 + 当前任务紧凑摘要与建议阶段提示 + 面板 `namingRule` | 维护任务和依赖，用 `task_dispatch` 派发任务（`session_create`/`session_send` 仅用于临时协作），推进需求阶段 |
+| `requirement / project-focus` | 项目会话指引（需求目录、唯一附属项目、若绑定 `taskId` 则附带任务目标/验收标准/`writeScopes`） | 只改绑定项目；动手前先调用 `task_claim`，完成后调用 `task_handoff` 写回完成说明 |
+| `requirement / derived` | 需求子会话指引（所属需求、需求目录、可选绑定任务详情） | 聚焦子目标；动手前先调用 `task_claim`，完成后调用 `task_handoff` 写回结果 |
 
-### 5.2 七个高内聚 Agent 工具（`src/host/agent-tools.ts`）
+### 5.2 九个高内聚 Agent 工具（`src/host/agent-tools.ts`）
 
 全部 `host: 'independent'`，自动经 `exec.agent?.session?.id` 推断默认 `panelId` / `requirementId` / `taskId`：
 
-1. **`panel_overview`**（只读）：查看面板、项目池、需求（含阶段、任务计数、跨需求主仓碰撞警告）、单需求详情（项目、工作树、会话树、任务 DAG 摘要与产物）。
-2. **`requirement_create`**（写入）：创建需求（支持指定初始状态默认 `shaping`、优先级、标签、关联项目、工作树选项，并支持一次性传入初始 `tasks` 列表同步建图）。
-3. **`requirement_update`**（写入）：更新需求标题、描述、5+1 状态、优先级、标签、增删关联项目、登记静态 `planArtifacts`。
-4. **`requirement_session_bind`**（写入）：绑定/解绑会话，强制单归属唯一性；**显式支持 `projectId: null` / `taskId: null` 清空标签**（根治 V1 Bug）。
-5. **`task_upsert`**（写入，**V2 新增**）：在需求下批量创建或按 `expectedRevision` 更新 `WorkTask`（支持设置 `title`、`description`、`status`、`priority`、`projectId`、`blockedBy`、`writeScopes`、`acceptanceCriteria`），内建 DAG 环校验并返回计算后的 `ready` 与 `writeScopeWarnings`。
-6. **`task_ready`**（只读，**V2 新增**）：查询当前需求（可按 `projectId` 过滤）中所有前置已满足的就绪任务、被阻塞任务及写作用域冲突提示（对标 Beads `bd ready`）。
-7. **`task_handoff`**（写入，**V2 新增**）：将指定任务标记为 `done` / `in_review` / `blocked`，记录结构化 `handoff`（`summary`、`verification`、`artifacts`），自动更新验收条款并返回**本次最新解除阻塞的下游 Ready 任务清单**，便于统筹会话或开发者决策下一波执行。
+1. **`panel_overview`**（只读）：查看面板、项目列表、需求（含阶段、任务计数、仓库冲突提示）及选中需求的精简摘要（会话树、任务计数、可开始与进行中任务）。需要全量任务时调用 `task_ready({ includeAll: true })`。
+2. **`requirement_create`**（写入）：创建需求（初始状态仅允许 `triage`/`shaping`/`in_progress`，默认 `shaping`；`projectIds` 可选），支持初始任务和 Worktree 选项。
+3. **`requirement_update`**（写入）：更新需求标题、描述、阶段（按状态机迁移表校验）、优先级、标签、关联项目与静态 `planArtifacts`。
+4. **`requirement_session_bind`**（写入）：绑定/解绑会话并强制单归属唯一性，支持显式传 `projectId: null` / `taskId: null` 清空标签。
+5. **`task_upsert`**（写入）：批量创建或更新任务（更新已有任务必填 `expectedRevision`），支持 `blockedReason: null` 解除卡住，返回本次改动任务及新解锁的可开始任务。
+6. **`task_ready`**（只读）：查询可开始、进行中、卡住/等依赖的任务和改动范围重叠提示；支持 `includeAll: true` 返回全量任务。
+7. **`task_dispatch`**（写入）：统筹会话专用派发工具，为就绪任务开新会话、认领并发送任务说明，返回 `{ dispatched, failed, warnings }`。
+8. **`task_claim`**（写入）：项目会话与子会话专用认领工具，把就绪任务设为 `in_progress` 并记录负责会话。
+9. **`task_handoff`**（写入）：将任务标记为 `done`（清空 `blockedReason`）或 `blocked`（保持 `in_progress` 并写入 `blockedReason`），非负责会话调用时必填 `expectedRevision`，并返回新解锁的可开始任务。
 
 ### 5.3 半自动任务派发（Single Dispatch & Batch Fan-Out）
 

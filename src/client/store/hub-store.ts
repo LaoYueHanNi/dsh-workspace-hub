@@ -21,7 +21,8 @@ import {
 } from '../api.ts'
 
 export type SessionLiveStatusKind = 'attention' | 'failed' | 'running' | 'unread' | 'idle'
-export type HubActiveView = 'kanban' | 'cockpit' | 'topology' | 'plan'
+export type HubActiveView = 'kanban' | 'repo-map' | 'requirement'
+export type HubRequirementTab = 'tasks' | 'plan' | 'delivery' | 'artifacts' | 'sessions'
 
 /** Structural mirror of DSH 0.4 `uiSession:sessionStatus` entry. */
 export interface DshSessionStatusLike {
@@ -66,9 +67,13 @@ export interface HubClientStoreState {
   healthByRequirement: Record<string, RequirementHealthReport>
   deliveryByRequirement: Record<string, RequirementDeliverySummary>
   dshStatuses: ReadonlyMap<string, DshSessionStatusLike>
+  /** True while host `uiSession:sessionStatus` is actively bound; ignores sampled `runtime.active`. */
+  dshStatusBound: boolean
   selectedPanelId: string | null
   selectedRequirementId: string | null
+  recentRequirementIds: string[]
   activeView: HubActiveView
+  requirementTab: HubRequirementTab
 }
 
 export type HubRpcInvoker = <A extends HubRpcAction>(
@@ -84,18 +89,25 @@ export interface HubClientStoreDeps {
 
 const EMPTY_DSH_STATUSES: ReadonlyMap<string, DshSessionStatusLike> = new Map()
 const DEFAULT_RESET_THROTTLE_MS = 250
+const MAX_RECENT_REQUIREMENTS = 5
 
 /**
- * Compute the unified live status indicator for a session by prioritizing DSH `uiSession:sessionStatus`
- * signals over the Host runtime `active` fallback.
+ * Compute the unified live status indicator for a session.
+ * When host `uiSession:sessionStatus` is bound (`dshBound === true`), it is the sole
+ * authority for running state; `runtime.active` is used only as a fallback when unbound.
  */
 export function computeSessionLiveStatus(
   dshStatus?: DshSessionStatusLike,
   runtime?: SessionRuntimeInfo,
+  dshBound = false,
 ): SessionLiveStatusKind {
   if (dshStatus?.pendingInteraction !== undefined) return 'attention'
   if (dshStatus?.completionFailed === true) return 'failed'
-  if (dshStatus?.running === true || runtime?.active === true) return 'running'
+  if (dshBound) {
+    if (dshStatus?.running === true) return 'running'
+  } else {
+    if (dshStatus?.running === true || runtime?.active === true) return 'running'
+  }
   if (dshStatus?.completionUnread === true) return 'unread'
   return 'idle'
 }
@@ -146,9 +158,12 @@ export class HubClientStore {
     healthByRequirement: {},
     deliveryByRequirement: {},
     dshStatuses: EMPTY_DSH_STATUSES,
+    dshStatusBound: false,
     selectedPanelId: null,
     selectedRequirementId: null,
+    recentRequirementIds: [],
     activeView: 'kanban',
+    requirementTab: 'tasks',
   }
 
   private started = false
@@ -183,8 +198,8 @@ export class HubClientStore {
   }
 
   /**
-   * Start the store lifecycle: load initial `state.get` snapshot and open the SSE stream.
-   * Returns a disposer that tears down the SSE connection and pending reset timers.
+   * Start the store lifecycle: fetch the initial `state.get` snapshot first so SSE connects
+   * with `sinceRev` (eliminating the startup race window where events could be dropped).
    */
   start(): () => void {
     if (this.started) {
@@ -194,20 +209,21 @@ export class HubClientStore {
     }
     this.started = true
 
-    const initialRev = this.state.snapshot?.rev
-    this.stopEvents = this.subscribeEvents({
-      ...(initialRev !== undefined ? { sinceRev: initialRev } : {}),
-      onEvent: (event) => {
-        this.applyDomainEvent(event)
-      },
-      onConnectionChange: (connectionState) => {
-        this.setState(prev =>
-          prev.connectionState === connectionState ? prev : { ...prev, connectionState },
-        )
-      },
+    void this.refresh().then((snapshot) => {
+      if (!this.started) return
+      const initialRev = snapshot?.rev ?? this.state.snapshot?.rev
+      this.stopEvents = this.subscribeEvents({
+        ...(initialRev !== undefined ? { sinceRev: initialRev } : {}),
+        onEvent: (event) => {
+          this.applyDomainEvent(event)
+        },
+        onConnectionChange: (connectionState) => {
+          this.setState(prev =>
+            prev.connectionState === connectionState ? prev : { ...prev, connectionState },
+          )
+        },
+      })
     })
-
-    void this.refresh()
 
     return () => {
       this.stop()
@@ -228,7 +244,7 @@ export class HubClientStore {
   bindDshSessionStatus(service: DshSessionStatusServiceLike): () => void {
     const sync = (): void => {
       const nextMap = new Map(service.getSnapshot())
-      this.setState(prev => ({ ...prev, dshStatuses: nextMap }))
+      this.setState(prev => ({ ...prev, dshStatuses: nextMap, dshStatusBound: true }))
     }
 
     sync()
@@ -237,7 +253,9 @@ export class HubClientStore {
     return () => {
       unsub()
       this.setState(prev =>
-        prev.dshStatuses.size === 0 ? prev : { ...prev, dshStatuses: EMPTY_DSH_STATUSES },
+        prev.dshStatuses.size === 0 && !prev.dshStatusBound
+          ? prev
+          : { ...prev, dshStatuses: EMPTY_DSH_STATUSES, dshStatusBound: false },
       )
     }
   }
@@ -287,6 +305,10 @@ export class HubClientStore {
             deliveryByRequirement: pruneByActiveReqs(prev.deliveryByRequirement),
             selectedPanelId,
             selectedRequirementId,
+            recentRequirementIds: prev.recentRequirementIds.filter(id => activeReqIds.has(id)),
+            activeView: selectedRequirementId === null && prev.activeView === 'requirement'
+              ? 'kanban'
+              : prev.activeView,
           }
         })
         return snapshot
@@ -372,7 +394,7 @@ export class HubClientStore {
             && deletedReqSet.has(prev.selectedRequirementId)
             ? null
             : prev.selectedRequirementId
-          const activeView = selectedRequirementId === null && prev.activeView === 'cockpit'
+          const activeView = selectedRequirementId === null && prev.activeView === 'requirement'
             ? 'kanban'
             : prev.activeView
 
@@ -380,6 +402,7 @@ export class HubClientStore {
             ...prev,
             selectedPanelId,
             selectedRequirementId,
+            recentRequirementIds: prev.recentRequirementIds.filter(id => !deletedReqSet.has(id)),
             activeView,
             tasksByRequirement,
             healthByRequirement,
@@ -432,13 +455,14 @@ export class HubClientStore {
           const selectedRequirementId = prev.selectedRequirementId === event.requirementId
             ? null
             : prev.selectedRequirementId
-          const activeView = selectedRequirementId === null && prev.activeView === 'cockpit'
+          const activeView = selectedRequirementId === null && prev.activeView === 'requirement'
             ? 'kanban'
             : prev.activeView
 
           return {
             ...prev,
             selectedRequirementId,
+            recentRequirementIds: prev.recentRequirementIds.filter(id => id !== event.requirementId),
             activeView,
             tasksByRequirement,
             healthByRequirement,
@@ -657,21 +681,28 @@ export class HubClientStore {
         ...prev,
         selectedPanelId: id,
         selectedRequirementId: keepReq ? prev.selectedRequirementId : null,
+        activeView: !keepReq && prev.activeView === 'requirement' ? 'kanban' : prev.activeView,
       }
     })
   }
 
   selectRequirement(id: string | null): void {
     this.setState((prev) => {
-      if (prev.selectedRequirementId === id) return prev
+      if (prev.selectedRequirementId === id && (id === null || prev.recentRequirementIds[0] === id)) {
+        return prev
+      }
       const targetReq = id !== null
         ? prev.snapshot?.requirements.find(req => req.id === id)
         : undefined
       const selectedPanelId = targetReq !== undefined ? targetReq.panelId : prev.selectedPanelId
+      const recentRequirementIds = id !== null
+        ? [id, ...prev.recentRequirementIds.filter(existing => existing !== id)].slice(0, MAX_RECENT_REQUIREMENTS)
+        : prev.recentRequirementIds
       return {
         ...prev,
         selectedPanelId,
         selectedRequirementId: id,
+        recentRequirementIds,
       }
     })
   }
@@ -680,10 +711,14 @@ export class HubClientStore {
     this.setState(prev => (prev.activeView === view ? prev : { ...prev, activeView: view }))
   }
 
+  setRequirementTab(tab: HubRequirementTab): void {
+    this.setState(prev => (prev.requirementTab === tab ? prev : { ...prev, requirementTab: tab }))
+  }
+
   getSessionLiveStatus(sessionId: string): SessionLiveStatusKind {
     const dshStatus = this.state.dshStatuses.get(sessionId)
     const runtime = this.state.snapshot?.sessionRuntime[sessionId]
-    return computeSessionLiveStatus(dshStatus, runtime)
+    return computeSessionLiveStatus(dshStatus, runtime, this.state.dshStatusBound)
   }
 
   /**

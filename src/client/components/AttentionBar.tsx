@@ -46,7 +46,7 @@ export function AttentionBar({
 
   const summary = useMemo(
     () => store.getAttentionSummary(panelId ?? undefined),
-    [store, state.snapshot, state.dshStatuses, panelId],
+    [store, state.snapshot, state.dshStatuses, state.dshStatusBound, panelId],
   )
 
   const reqMap = useMemo(() => {

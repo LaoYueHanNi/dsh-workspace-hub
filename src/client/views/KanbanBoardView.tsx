@@ -1,21 +1,22 @@
-import { useMemo, useState, type DragEvent } from 'react'
+import { useEffect, useMemo, useState, type DragEvent } from 'react'
 import { filterVisibleSessions } from '../../shared/session-tree.ts'
 import type {
-  HubErrorCode,
   ManagedSessionRecord,
   PriorityLevel,
   RepoCollisionWarning,
   Requirement,
   RequirementStatus,
 } from '../../shared/types.ts'
-import { HubRpcError, hubApi } from '../api.ts'
-import type { LocaleKey, TranslateFn } from '../locales.ts'
-import type { SessionLiveStatusKind } from '../store/hub-store.ts'
-import type { KanbanBoardViewProps } from '../view-contracts.ts'
+import { allowedTargets, canTransition, suggestNextStatus } from '../../shared/workflow.ts'
+import { hubApi } from '../api.ts'
 import { Checkbox } from '../components/Checkbox.tsx'
 import { SessionStatusDot } from '../components/SessionStatusDot.tsx'
-import base from '../styles/tokens-base.module.css'
+import { formatHubError, formatHubWarnings } from '../format-feedback.ts'
+import type { LocaleKey } from '../locales.ts'
+import type { SessionLiveStatusKind } from '../store/hub-store.ts'
 import css from '../styles/kanban.module.css'
+import base from '../styles/tokens-base.module.css'
+import type { KanbanBoardViewProps } from '../view-contracts.ts'
 
 type BoardColumnKey = 'shaping' | 'in_progress' | 'in_review' | 'completed'
 type DropTargetKey = BoardColumnKey | 'canceled'
@@ -86,28 +87,8 @@ const LIVE_STATUS_RANK: Readonly<Record<SessionLiveStatusKind, number>> = {
   idle: 0,
 }
 
-const ERROR_CODE_KEY: Readonly<Record<HubErrorCode, LocaleKey>> = {
-  'bad-request': 'errors.bad-request',
-  'not-found': 'errors.not-found',
-  'session-ownership-conflict': 'errors.session-ownership-conflict',
-  'task-revision-conflict': 'errors.task-revision-conflict',
-  'task-cycle-detected': 'errors.task-cycle-detected',
-  'worktree-branch-conflict': 'errors.worktree-branch-conflict',
-  'worktree-service-unavailable': 'errors.worktree-service-unavailable',
-  'prompt-dispatch-unavailable': 'errors.prompt-dispatch-unavailable',
-  'internal-error': 'errors.internal-error',
-}
-
 function cx(...classes: ReadonlyArray<string | false | null | undefined>): string {
   return classes.filter((c): c is string => typeof c === 'string' && c.length > 0).join(' ')
-}
-
-function formatError(err: unknown, t: TranslateFn): string {
-  if (err instanceof HubRpcError) {
-    const localized = t(ERROR_CODE_KEY[err.code])
-    return err.message !== '' && err.message !== localized ? `${localized} (${err.message})` : localized
-  }
-  return err instanceof Error ? err.message : String(err)
 }
 
 function priorityBadgeClass(priority: PriorityLevel): string | undefined {
@@ -124,8 +105,8 @@ function priorityBadgeClass(priority: PriorityLevel): string | undefined {
 }
 
 /**
- * Panel-level 5+1 Kanban overview supporting native HTML5 drag-and-drop transitions,
- * soft WIP limit warnings, repo collision flags, and consistent blank-session filtering.
+ * Panel-level Kanban board with stage transition validation, accessible card menu (`…`),
+ * directory-unavailable badges, advisory next-stage hints, soft WIP warnings, and repo collision alerts.
  */
 export function KanbanBoardView({
   store,
@@ -145,10 +126,25 @@ export function KanbanBoardView({
   const [completedCollapsed, setCompletedCollapsed] = useState(true)
   const [draggingReqId, setDraggingReqId] = useState<string | null>(null)
   const [dragOverTarget, setDragOverTarget] = useState<DropTargetKey | null>(null)
+  const [openMenuReqId, setOpenMenuReqId] = useState<string | null>(null)
   const [updatingReqIds, setUpdatingReqIds] = useState<ReadonlySet<string>>(() => new Set())
 
   const snapshot = state.snapshot
   const gitWorktreeAvailable = snapshot?.capabilities.gitWorktreeAvailable === true
+
+  useEffect(() => {
+    if (openMenuReqId === null) return
+    const close = (): void => setOpenMenuReqId(null)
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setOpenMenuReqId(null)
+    }
+    document.addEventListener('click', close)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('click', close)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [openMenuReqId])
 
   const panelRequirements = useMemo(() => {
     if (snapshot === null) return []
@@ -157,6 +153,11 @@ export function KanbanBoardView({
       .slice()
       .sort((a, b) => b.updatedAt - a.updatedAt)
   }, [snapshot, panel.id])
+
+  const draggingReq = useMemo(
+    () => (draggingReqId !== null ? panelRequirements.find(r => r.id === draggingReqId) : undefined),
+    [draggingReqId, panelRequirements],
+  )
 
   const allTags = useMemo(() => {
     const tagSet = new Set<string>()
@@ -201,7 +202,6 @@ export function KanbanBoardView({
     })
   }, [panelRequirements, searchQuery, projectFilter, tagFilter])
 
-  // Group visible (non-blank) sessions by requirement consistently across all statuses (including completed/canceled).
   const sessionsByReq = useMemo(() => {
     const grouped = new Map<string, ManagedSessionRecord[]>()
     if (snapshot === null) return grouped
@@ -238,13 +238,22 @@ export function KanbanBoardView({
 
   const wipExceeded = panel.wipLimit > 0 && totalInProgressCount > panel.wipLimit
 
-  const moveRequirementToStatus = async (req: Requirement, targetStatus: RequirementStatus): Promise<void> => {
-    if (targetStatus === 'shaping' && (req.status === 'triage' || req.status === 'shaping')) {
-      return
+  const resolveColumnDropTarget = (req: Requirement, targetKey: DropTargetKey): RequirementStatus | null => {
+    if (targetKey === 'canceled') {
+      return canTransition(req.status, 'canceled') ? 'canceled' : null
     }
-    if (req.status === targetStatus) return
+    if (targetKey === 'shaping') {
+      if (req.status === 'canceled') return canTransition(req.status, 'triage') ? 'triage' : null
+      if (req.status === 'triage' || req.status === 'shaping') return null
+      return canTransition(req.status, 'shaping') ? 'shaping' : null
+    }
+    return canTransition(req.status, targetKey) ? targetKey : null
+  }
 
-    setUpdatingReqIds(prev => {
+  const moveRequirementToStatus = async (req: Requirement, targetStatus: RequirementStatus): Promise<void> => {
+    if (req.status === targetStatus) return
+    setOpenMenuReqId(null)
+    setUpdatingReqIds((prev) => {
       const next = new Set(prev)
       next.add(req.id)
       return next
@@ -255,12 +264,13 @@ export function KanbanBoardView({
         status: targetStatus,
       })
       if (res.warnings.length > 0) {
-        onNotify('warn', res.warnings.join(' '))
+        onNotify('warn', formatHubWarnings(res.warnings, t))
       }
     } catch (err) {
-      onNotify('error', formatError(err, t))
+      const formatted = formatHubError(err, t)
+      onNotify('error', formatted.message, formatted.detail !== undefined ? { detail: formatted.detail } : undefined)
     } finally {
-      setUpdatingReqIds(prev => {
+      setUpdatingReqIds((prev) => {
         if (!prev.has(req.id)) return prev
         const next = new Set(prev)
         next.delete(req.id)
@@ -281,6 +291,9 @@ export function KanbanBoardView({
   }
 
   const handleDragOver = (event: DragEvent<HTMLElement>, targetKey: DropTargetKey): void => {
+    if (draggingReq !== undefined && resolveColumnDropTarget(draggingReq, targetKey) === null) {
+      return
+    }
     event.preventDefault()
     event.dataTransfer.dropEffect = 'move'
     if (dragOverTarget !== targetKey) {
@@ -293,7 +306,7 @@ export function KanbanBoardView({
     setDragOverTarget(prev => (prev === targetKey ? null : prev))
   }
 
-  const handleDrop = (event: DragEvent<HTMLElement>, targetStatus: RequirementStatus): void => {
+  const handleDrop = (event: DragEvent<HTMLElement>, targetKey: DropTargetKey): void => {
     event.preventDefault()
     const droppedId = event.dataTransfer.getData('text/plain') || draggingReqId
     setDragOverTarget(null)
@@ -301,6 +314,8 @@ export function KanbanBoardView({
     if (droppedId === null || droppedId === '') return
     const req = panelRequirements.find(item => item.id === droppedId)
     if (req === undefined) return
+    const targetStatus = resolveColumnDropTarget(req, targetKey)
+    if (targetStatus === null) return
     void moveRequirementToStatus(req, targetStatus)
   }
 
@@ -323,8 +338,12 @@ export function KanbanBoardView({
 
     const collisions = collisionsByReq.get(req.id) ?? []
     const hasCollision = collisions.length > 0
+    const isDirUnavailable = taskSummary?.unavailable === true
+    const suggested = suggestNextStatus(req, taskSummary)
+    const targets = allowedTargets(req.status)
     const isDragging = draggingReqId === req.id
     const isBusy = updatingReqIds.has(req.id)
+    const menuOpen = openMenuReqId === req.id
     const maxProjectsShown = 3
     const shownProjects = req.projects.slice(0, maxProjectsShown)
     const hiddenProjectCount = Math.max(0, req.projects.length - maxProjectsShown)
@@ -335,27 +354,26 @@ export function KanbanBoardView({
     return (
       <article
         key={req.id}
-        role="button"
-        tabIndex={0}
         draggable={!isBusy}
         className={cx(
           css.reqCard,
           isDragging && css.reqCardDragging,
           isBusy && css.reqCardBusy,
-          hasCollision && css.reqCardCollision,
+          (hasCollision || isDirUnavailable) && css.reqCardCollision,
         )}
         onDragStart={e => handleDragStart(e, req.id)}
         onDragEnd={handleDragEnd}
-        onClick={() => onSelectRequirement(req.id)}
-        onKeyDown={e => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault()
-            onSelectRequirement(req.id)
-          }
-        }}
       >
         <div className={css.reqCardTop}>
-          <h4 className={css.reqCardTitle} title={req.title}>{req.title}</h4>
+          <button
+            type="button"
+            className={css.reqCardTitleBtn}
+            title={req.title}
+            onClick={() => onSelectRequirement(req.id)}
+          >
+            {req.title}
+          </button>
+
           <div className={css.reqCardBadges}>
             {(req.status === 'triage' || req.status === 'shaping' || req.status === 'canceled') && (
               <span className={cx(base.badge, req.status === 'canceled' && base.badgeMuted)}>
@@ -367,8 +385,52 @@ export function KanbanBoardView({
                 {t(PRIORITY_LABEL_KEY[req.priority])}
               </span>
             )}
+            {targets.length > 0 && (
+              <div
+                className={css.cardMenuWrap}
+                onClick={e => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  className={cx(base.btn, base.btnSm, base.btnGhost)}
+                  aria-label={t('common.more')}
+                  aria-haspopup="menu"
+                  aria-expanded={menuOpen}
+                  onClick={() => setOpenMenuReqId(prev => (prev === req.id ? null : req.id))}
+                >
+                  …
+                </button>
+                {menuOpen && (
+                  <div className={css.cardMenu} role="menu">
+                    <div className={css.cardMenuTitle}>{t('req.moveTo')}</div>
+                    {targets.map(target => (
+                      <button
+                        key={target}
+                        type="button"
+                        role="menuitem"
+                        className={css.cardMenuItem}
+                        onClick={() => void moveRequirementToStatus(req, target)}
+                      >
+                        <span>{t(STATUS_LABEL_KEY[target])}</span>
+                        {suggested === target && (
+                          <span className={cx(base.badge, base.badgeBrand)}>✓</span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
+
+        {isDirUnavailable && (
+          <div>
+            <span className={cx(base.badge, base.badgeError)} title={req.dirPath}>
+              {t('req.dirUnavailableBadge')}
+            </span>
+          </div>
+        )}
 
         {(shownProjects.length > 0 || (req.tags !== undefined && req.tags.length > 0)) && (
           <div className={css.chipRow}>
@@ -386,7 +448,7 @@ export function KanbanBoardView({
           </div>
         )}
 
-        {taskSummary !== undefined && taskSummary.total > 0 && (
+        {taskSummary !== undefined && !isDirUnavailable && taskSummary.total > 0 && (
           <div className={css.progressBlock}>
             <div className={css.progressMeta}>
               <span>{t('req.tasksProgress', { done: taskSummary.done, total: taskSummary.total })}</span>
@@ -405,16 +467,19 @@ export function KanbanBoardView({
           </div>
         )}
 
+        {suggested !== undefined && (
+          <div className={css.suggestHintRow}>
+            {suggested === 'in_review' ? t('req.suggest.in_review') : t('req.suggest.in_progress')}
+          </div>
+        )}
+
         <div className={css.reqCardFooter}>
           {topSessionId !== undefined ? (
             <button
               type="button"
               className={css.sessionPulseBtn}
               title={t('attention.jumpToSession')}
-              onClick={e => {
-                e.stopPropagation()
-                onOpenSession(topSessionId)
-              }}
+              onClick={() => onOpenSession(topSessionId)}
             >
               <SessionStatusDot status={topStatus} title={t(LIVE_STATUS_LABEL_KEY[topStatus])} />
               <span>{t('req.sessionsCount', { count: visibleSessions.length })}</span>
@@ -451,10 +516,7 @@ export function KanbanBoardView({
               className={cx(base.btn, base.btnSm)}
               disabled={!gitWorktreeAvailable}
               title={gitWorktreeAvailable ? undefined : t('worktree.unavailableTip')}
-              onClick={e => {
-                e.stopPropagation()
-                onOpenWorktreeModal(req, 'enable')
-              }}
+              onClick={() => onOpenWorktreeModal(req, 'enable')}
             >
               {t('attention.enableWorktreeQuick')}
             </button>
@@ -468,6 +530,8 @@ export function KanbanBoardView({
     () => filteredRequirements.filter(req => req.status === 'canceled'),
     [filteredRequirements],
   )
+
+  const canDropCanceled = draggingReq === undefined || resolveColumnDropTarget(draggingReq, 'canceled') !== null
 
   return (
     <div className={css.boardRoot}>
@@ -544,7 +608,9 @@ export function KanbanBoardView({
             const isCompleted = col.key === 'completed'
             const isCollapsed = isCompleted && completedCollapsed
             const isInProgress = col.key === 'in_progress'
-            const isDropActive = dragOverTarget === col.key
+            const dropAllowed = draggingReq === undefined || resolveColumnDropTarget(draggingReq, col.key) !== null
+            const isDropActive = dragOverTarget === col.key && dropAllowed
+            const isDropDisabled = draggingReq !== undefined && !dropAllowed
             const colLabel = t(col.labelKey)
 
             return (
@@ -555,10 +621,11 @@ export function KanbanBoardView({
                   isCollapsed && css.columnCollapsed,
                   isInProgress && wipExceeded && css.columnWipWarn,
                   isDropActive && css.columnDropActive,
+                  isDropDisabled && css.columnDropDisabled,
                 )}
                 onDragOver={e => handleDragOver(e, col.key)}
                 onDragLeave={e => handleDragLeave(e, col.key)}
-                onDrop={e => handleDrop(e, col.targetStatus)}
+                onDrop={e => handleDrop(e, col.key)}
               >
                 <header
                   className={cx(
@@ -640,7 +707,11 @@ export function KanbanBoardView({
 
         {showCanceled && (
           <section
-            className={cx(css.canceledSection, dragOverTarget === 'canceled' && css.columnDropActive)}
+            className={cx(
+              css.canceledSection,
+              dragOverTarget === 'canceled' && canDropCanceled && css.columnDropActive,
+              draggingReq !== undefined && !canDropCanceled && css.columnDropDisabled,
+            )}
             onDragOver={e => handleDragOver(e, 'canceled')}
             onDragLeave={e => handleDragLeave(e, 'canceled')}
             onDrop={e => handleDrop(e, 'canceled')}
@@ -651,7 +722,7 @@ export function KanbanBoardView({
                 <span className={cx(base.badge, base.badgeMuted)}>{canceledRequirements.length}</span>
               </div>
             </header>
-            {dragOverTarget === 'canceled' && (
+            {dragOverTarget === 'canceled' && canDropCanceled && (
               <div className={css.dropHintBar}>
                 {t('kanban.dropHere', { column: t('req.status.canceled') })}
               </div>

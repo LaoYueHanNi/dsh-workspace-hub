@@ -5,9 +5,10 @@ import type {
   WorkTaskAcceptanceCriterion,
   WorkTaskStatus,
 } from '../../shared/types.ts'
-import { hubApi, HubRpcError } from '../api.ts'
+import { hubApi } from '../api.ts'
 import { Checkbox } from '../components/Checkbox.tsx'
-import type { LocaleKey, TranslateFn } from '../locales.ts'
+import { formatHubError, type FormattedHubError } from '../format-feedback.ts'
+import type { LocaleKey } from '../locales.ts'
 import modalCss from '../styles/modals.module.css'
 import baseCss from '../styles/tokens-base.module.css'
 import type { TaskEditModalProps } from '../view-contracts.ts'
@@ -15,25 +16,17 @@ import type { TaskEditModalProps } from '../view-contracts.ts'
 const TASK_STATUSES: readonly WorkTaskStatus[] = [
   'pending',
   'in_progress',
-  'in_review',
   'done',
-  'blocked',
   'canceled',
 ]
 
 const PRIORITIES: readonly PriorityLevel[] = ['urgent', 'high', 'medium', 'low']
 
-function formatRpcError(err: unknown, t: TranslateFn): string {
-  if (err instanceof HubRpcError) {
-    const key = `errors.${err.code}` as LocaleKey
-    return `${t(key)} (${err.message})`
-  }
-  return err instanceof Error ? err.message : String(err)
-}
-
 /**
- * Create or edit a WorkTask node inside a requirement's task DAG, carrying optimistic-lock
- * `expectedRevision` on edits and supporting blockers, write scopes, and acceptance criteria.
+ * Create or edit a WorkTask node inside a requirement:
+ * - 4-status model + optional `blockedReason` (M-1)
+ * - Auto-refreshes to latest revision & values on `task-revision-conflict` (S-6)
+ * - Keeps errors strictly inside the modal with field highlighting (U-6)
  */
 export function TaskEditModal({
   requirement,
@@ -42,15 +35,16 @@ export function TaskEditModal({
   t,
   onClose,
   onSaved,
-  onNotify,
 }: TaskEditModalProps) {
   const isEdit = editingTask !== undefined
 
+  const [currentRevision, setCurrentRevision] = useState<number>(editingTask?.revision ?? 0)
   const [title, setTitle] = useState(editingTask?.title ?? '')
   const [description, setDescription] = useState(editingTask?.description ?? '')
   const [status, setStatus] = useState<WorkTaskStatus>(editingTask?.status ?? 'pending')
   const [priority, setPriority] = useState<PriorityLevel | ''>(editingTask?.priority ?? '')
   const [projectId, setProjectId] = useState<string>(editingTask?.projectId ?? '')
+  const [blockedReason, setBlockedReason] = useState<string>(editingTask?.blockedReason ?? '')
   const [blockedBy, setBlockedBy] = useState<ReadonlySet<string>>(
     () => new Set(editingTask?.blockedBy ?? []),
   )
@@ -63,7 +57,7 @@ export function TaskEditModal({
   const [newCriterionText, setNewCriterionText] = useState('')
 
   const [submitting, setSubmitting] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<FormattedHubError | null>(null)
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
@@ -78,9 +72,9 @@ export function TaskEditModal({
   const candidateBlockers = useMemo(
     () =>
       existingTasks.filter(
-        task => task.id !== editingTask?.id && task.status !== 'canceled',
+        task => task.id !== editingTask?.id && (task.status !== 'canceled' || blockedBy.has(task.id)),
       ),
-    [existingTasks, editingTask?.id],
+    [existingTasks, editingTask?.id, blockedBy],
   )
 
   const handleAddCriterion = (): void => {
@@ -100,11 +94,12 @@ export function TaskEditModal({
   const handleSubmit = async (): Promise<void> => {
     const trimmedTitle = title.trim()
     if (trimmedTitle === '') {
-      setError(t('errors.bad-request'))
+      setError({ message: t('errors.bad-request'), field: 'title' })
       return
     }
 
     const trimmedDesc = description.trim()
+    const trimmedBlocked = blockedReason.trim()
     const writeScopes = writeScopesText
       .split(/\r?\n/)
       .map(s => s.trim())
@@ -114,12 +109,13 @@ export function TaskEditModal({
     const item: UpsertWorkTaskItem = isEdit
       ? {
           id: editingTask.id,
-          expectedRevision: editingTask.revision,
+          expectedRevision: currentRevision,
           title: trimmedTitle,
           description: trimmedDesc !== '' ? trimmedDesc : null,
           status,
           priority: priority !== '' ? priority : null,
           projectId: projectId !== '' ? projectId : null,
+          blockedReason: trimmedBlocked !== '' ? trimmedBlocked : null,
           blockedBy: blockedByList,
           writeScopes,
           acceptanceCriteria: criteria,
@@ -130,6 +126,7 @@ export function TaskEditModal({
           status,
           ...(priority !== '' ? { priority } : {}),
           ...(projectId !== '' ? { projectId } : {}),
+          ...(trimmedBlocked !== '' ? { blockedReason: trimmedBlocked } : {}),
           blockedBy: blockedByList,
           writeScopes,
           acceptanceCriteria: criteria,
@@ -145,13 +142,41 @@ export function TaskEditModal({
       onSaved(res.warnings)
       onClose()
     } catch (err: unknown) {
-      const msg = formatRpcError(err, t)
-      setError(msg)
-      onNotify('error', msg)
+      const formatted = formatHubError(err, t)
+      if (isEdit && formatted.code === 'task-revision-conflict') {
+        // S-6: reload the latest task revision & values into the form so the user can review and save.
+        try {
+          const latest = await hubApi.listTasks({ requirementId: requirement.id })
+          const fresh = latest.tasks.find(itemTask => itemTask.id === editingTask.id)
+          if (fresh !== undefined) {
+            setCurrentRevision(fresh.revision)
+            setTitle(fresh.title)
+            setDescription(fresh.description ?? '')
+            setStatus(fresh.status)
+            setPriority(fresh.priority ?? '')
+            setProjectId(fresh.projectId ?? '')
+            setBlockedReason(fresh.blockedReason ?? '')
+            setBlockedBy(new Set(fresh.blockedBy))
+            setWriteScopesText(fresh.writeScopes.join('\n'))
+            setCriteria(fresh.acceptanceCriteria.map(c => ({ ...c })))
+          }
+        } catch {
+          // Best-effort refresh; keep conflict banner visible.
+        }
+        setError({
+          message: t('task.conflictRefreshed'),
+          code: 'task-revision-conflict',
+          ...(formatted.detail !== undefined ? { detail: formatted.detail } : {}),
+        })
+      } else {
+        setError(formatted)
+      }
     } finally {
       setSubmitting(false)
     }
   }
+
+  const invalidField = error?.field
 
   return (
     <div
@@ -191,17 +216,21 @@ export function TaskEditModal({
 
         <div className={modalCss.body}>
           {error !== null && (
-            <div className={`${baseCss.banner} ${baseCss.bannerError}`}>
-              <span>{error}</span>
+            <div className={`${baseCss.banner} ${baseCss.bannerError}`} role="alert" title={error.detail}>
+              <span>{error.message}</span>
             </div>
           )}
 
           <div className={modalCss.field}>
             <label className={modalCss.fieldLabel}>{t('task.titleLabel')}</label>
             <input
-              className={baseCss.input}
+              className={`${baseCss.input} ${invalidField === 'title' ? modalCss.fieldErrorInput : ''}`}
+              aria-invalid={invalidField === 'title'}
               value={title}
-              onChange={e => setTitle(e.target.value)}
+              onChange={(e) => {
+                setTitle(e.target.value)
+                if (invalidField === 'title') setError(null)
+              }}
               placeholder={t('task.titlePlaceholder')}
               autoFocus
             />
@@ -266,6 +295,18 @@ export function TaskEditModal({
               </select>
             </div>
           </div>
+
+          {status !== 'done' && status !== 'canceled' && (
+            <div className={modalCss.field}>
+              <label className={modalCss.fieldLabel}>{t('task.blockedReason')}</label>
+              <input
+                className={baseCss.input}
+                value={blockedReason}
+                onChange={e => setBlockedReason(e.target.value)}
+                placeholder={t('task.blockedReasonPlaceholder')}
+              />
+            </div>
+          )}
 
           <div className={modalCss.field}>
             <label className={modalCss.fieldLabel}>{t('task.blockedBy')}</label>

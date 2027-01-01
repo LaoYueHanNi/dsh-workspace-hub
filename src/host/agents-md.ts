@@ -106,9 +106,9 @@ export function renderPanelAgentsBlock(panel: ProductPanel): string {
     '',
     '### Agent 工具指引',
     '',
-    '- 调用 `panel_overview` 查看面板、子项目池、活跃需求、任务计数与跨仓碰撞状态。',
+    '- 调用 `panel_overview` 查看面板、项目列表、活跃需求、任务计数与仓库冲突状态。',
     '- 调用 `requirement_create` / `requirement_update` / `requirement_session_bind` 管理需求工作区与会话归属。',
-    '- 调用 `task_ready` / `task_upsert` / `task_handoff` 维护需求级任务 DAG（`.workspace-hub/tasks.jsonl`）。',
+    '- 调用 `task_ready` / `task_upsert` / `task_dispatch` / `task_claim` / `task_handoff` 维护需求任务（`.workspace-hub/tasks.jsonl`）。',
   )
   return lines.join('\n')
 }
@@ -159,7 +159,7 @@ export function renderRequirementAgentsBlock(panel: ProductPanel, req: Requireme
     '### 跨仓规范与任务协作约定',
     '',
     '- **附属子项目规范提示**：DSH 0.4 多目录工作区仅自动加载当前主目录的 `AGENTS.md`。在修改任一附属子项目代码前，请先查阅对应挂载目录下的 `AGENTS.md`（若存在）以遵守该仓库独立规范。',
-    '- **任务图真相源**：本需求的结构化任务 DAG 存储于 `.workspace-hub/tasks.jsonl`，请优先通过 `task_ready`、`task_upsert` 与 `task_handoff` 读写任务依赖、认领状态与结构化交付回执，避免手改 JSONL。',
+    '- **任务文件**：本需求的任务存储在 `.workspace-hub/tasks.jsonl`，请通过 `task_ready`、`task_upsert`、`task_dispatch`、`task_claim` 与 `task_handoff` 读写任务状态与完成说明，不要手改 JSONL。',
     '- **公共产物落盘**：PRD、接口契约、联调记录与静态 Mermaid 图表默认保存于当前需求目录（主目录）。',
   )
   return lines.join('\n')
