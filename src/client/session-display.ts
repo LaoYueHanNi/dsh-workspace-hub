@@ -1,3 +1,4 @@
+import { normalizeManagedSessionRole } from '../shared/session-tree.ts'
 import type {
   ManagedSessionRecord,
   ManagedSessionRole,
@@ -32,9 +33,9 @@ export interface ResolveSessionTitleOptions {
 /**
  * Resolve a human-readable session title without leaking raw `session-<uuid>` strings:
  * 1. Real host title (non-empty, non-UUID)
- * 2. Linked task (`T-2 结算接口支持优惠券预览`)
+ * 2. Linked task (`T-2 结算接口支持优惠券预览`, or `T-2 · 任务` when task details are not loaded yet)
  * 3. Linked project + role (`acme-api · 项目`)
- * 4. Role + short ID (`统筹 · 2bff3f9a`)
+ * 4. Role + short ID (`统筹 (2bff3f9a)`)
  */
 export function resolveSessionDisplayTitle(
   sessionId: string,
@@ -45,7 +46,9 @@ export function resolveSessionDisplayTitle(
     return runtime!.title.trim()
   }
 
-  const role: ManagedSessionRole | undefined = record?.role
+  const role: ManagedSessionRole | undefined = record !== undefined
+    ? normalizeManagedSessionRole(record)
+    : undefined
   const roleLabel = role !== undefined && t !== undefined
     ? t(`session.role.${role}` as LocaleKey)
     : role

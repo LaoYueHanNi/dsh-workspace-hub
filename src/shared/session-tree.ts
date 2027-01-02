@@ -28,11 +28,48 @@ export interface BuildSessionTreeOptions {
   includeArchived?: boolean
 }
 
-const ROLE_ORDER: Readonly<Record<ManagedSessionRole, number>> = {
+export const SESSION_ROLE_ORDER: Readonly<Record<ManagedSessionRole, number>> = {
   discussion: 0,
   coordinator: 1,
   'project-focus': 2,
-  derived: 3,
+  task: 3,
+  derived: 4,
+}
+
+function hasNonEmptyTag(value: string | null | undefined): boolean {
+  return typeof value === 'string' && value.trim() !== ''
+}
+
+/**
+ * Resolve the canonical role for a requirement-scoped session:
+ * - Preserves `'derived'` lineage sessions regardless of project/task tags.
+ * - `projectId` present -> `'project-focus'` (project-scoped workspace + optional task contract).
+ * - No `projectId`, `taskId` present -> `'task'` (dedicated task execution session).
+ * - Neither -> `'coordinator'` (requirement coordinator session).
+ */
+export function resolveRequirementSessionRole(input: {
+  projectId?: string | null | undefined
+  taskId?: string | null | undefined
+  currentRole?: ManagedSessionRole | undefined
+}): Exclude<ManagedSessionRole, 'discussion'> {
+  if (input.currentRole === 'derived') return 'derived'
+  if (hasNonEmptyTag(input.projectId)) return 'project-focus'
+  if (hasNonEmptyTag(input.taskId)) return 'task'
+  return 'coordinator'
+}
+
+/**
+ * Normalize legacy session roles on read:
+ * Sessions persisted prior to the `'task'` role could carry `role: 'coordinator'` alongside a `taskId`
+ * when dispatched for tasks without a `projectId`. Normalize them to `'project-focus'` (if `projectId`
+ * is present) or `'task'` so prompts, UI grouping, and labels never misclassify them as coordinators.
+ */
+export function normalizeManagedSessionRole(record: ManagedSessionRecord): ManagedSessionRole {
+  if (record.scope !== 'requirement') return record.role
+  if (record.role === 'coordinator' && hasNonEmptyTag(record.taskId)) {
+    return hasNonEmptyTag(record.projectId) ? 'project-focus' : 'task'
+  }
+  return record.role
 }
 
 /**
@@ -55,7 +92,7 @@ export function filterVisibleSessions<T extends { sessionId: string }>(
 }
 
 function compareSessionRecords(a: ManagedSessionRecord, b: ManagedSessionRecord): number {
-  const roleDiff = ROLE_ORDER[a.role] - ROLE_ORDER[b.role]
+  const roleDiff = SESSION_ROLE_ORDER[normalizeManagedSessionRole(a)] - SESSION_ROLE_ORDER[normalizeManagedSessionRole(b)]
   if (roleDiff !== 0) return roleDiff
   if (a.boundAt !== b.boundAt) return a.boundAt - b.boundAt
   return a.sessionId.localeCompare(b.sessionId)
@@ -140,6 +177,26 @@ export function buildSessionTree(
 
   rootRecords.sort(compareSessionRecords)
   return rootRecords.map(root => materialize(root, 0))
+}
+
+/**
+ * Partition requirement session tree roots into coordinator sessions vs. execution/other sessions
+ * (`task`, `project-focus`, `derived`, etc.) using normalized roles.
+ */
+export function partitionRequirementSessionRoots(roots: readonly SessionTreeNode[]): {
+  coordinators: SessionTreeNode[]
+  others: SessionTreeNode[]
+} {
+  const coordinators: SessionTreeNode[] = []
+  const others: SessionTreeNode[] = []
+  for (const node of roots) {
+    if (normalizeManagedSessionRole(node.record) === 'coordinator') {
+      coordinators.push(node)
+    } else {
+      others.push(node)
+    }
+  }
+  return { coordinators, others }
 }
 
 /** Pre-order flatten a session lineage tree for indented list rendering. */

@@ -214,7 +214,7 @@ export interface RequirementTaskSummary {
 }
 
 export type ManagedSessionScope = 'panel-discussion' | 'requirement'
-export type ManagedSessionRole = 'discussion' | 'coordinator' | 'project-focus' | 'derived'
+export type ManagedSessionRole = 'discussion' | 'coordinator' | 'project-focus' | 'task' | 'derived'
 export type ManagedSessionSource =
   | 'hub-ui'
   | 'task-dispatch'

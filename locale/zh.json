@@ -249,6 +249,7 @@
   "session.role.discussion": "讨论",
   "session.role.coordinator": "统筹",
   "session.role.project-focus": "项目",
+  "session.role.task": "任务",
   "session.role.derived": "子会话",
   "session.live.attention": "等你处理",
   "session.live.failed": "出错了",

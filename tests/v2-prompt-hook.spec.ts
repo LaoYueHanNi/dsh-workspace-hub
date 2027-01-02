@@ -175,6 +175,46 @@ function createFakeStores(options: {
         source: 'session-tools-event',
         boundAt: 6,
       },
+      s_task: {
+        sessionId: 's_task',
+        scope: 'requirement',
+        panelId: 'panel_1',
+        requirementId: 'req_1',
+        role: 'task',
+        taskId: 'T-1',
+        source: 'task-dispatch',
+        boundAt: 7,
+      },
+      s_task_no_id: {
+        sessionId: 's_task_no_id',
+        scope: 'requirement',
+        panelId: 'panel_1',
+        requirementId: 'req_1',
+        role: 'task',
+        source: 'task-dispatch',
+        boundAt: 8,
+      },
+      s_legacy_coord_task: {
+        sessionId: 's_legacy_coord_task',
+        scope: 'requirement',
+        panelId: 'panel_1',
+        requirementId: 'req_1',
+        role: 'coordinator',
+        taskId: 'T-1',
+        source: 'task-dispatch',
+        boundAt: 9,
+      },
+      s_legacy_coord_proj_task: {
+        sessionId: 's_legacy_coord_proj_task',
+        scope: 'requirement',
+        panelId: 'panel_1',
+        requirementId: 'req_1',
+        role: 'coordinator',
+        projectId: 'p1',
+        taskId: 'T-1',
+        source: 'task-dispatch',
+        boundAt: 10,
+      },
     },
     archiveBatches: [],
   })
@@ -209,7 +249,7 @@ function createFakeStores(options: {
   }
 }
 
-describe('V2 prompt-hook: 4-role dynamic context & namingRule injection', () => {
+describe('V2 prompt-hook: 5-role dynamic context & namingRule injection', () => {
   it('renders panel-discussion shaping mainline and preserves literal {{placeholders}} in namingRule', () => {
     const deps = createFakeStores()
 
@@ -318,6 +358,49 @@ describe('V2 prompt-hook: 4-role dynamic context & namingRule injection', () => 
     expect(resolveNamingRuleContext(deps.registry, { session: { id: 's_derived_task' } })).toBe('')
     expect(resolveNamingRuleContext(deps.registry, { session: { id: 's_unbound' } })).toBe('')
     expect(resolveSessionMainlineContext(deps, { session: { id: 's_unbound' } })).toBe('')
+  })
+
+  it('renders dedicated task execution mainline with task contract and strict non-coordinator boundaries, and normalizes legacy coordinator+taskId records', () => {
+    const deps = createFakeStores()
+
+    const taskMainline = resolveSessionMainlineContext(deps, { session: { id: 's_task' } })
+    expect(taskMainline).toContain('[Workspace Hub · 任务执行会话]')
+    expect(taskMainline).not.toContain('[Workspace Hub · 需求统筹会话]')
+    expect(taskMainline).toContain('Alert Subscription V2')
+    expect(taskMainline).toContain('T-1')
+    expect(taskMainline).toContain('Implement OAuth callback handler')
+    expect(taskMainline).toContain('Handle PKCE exchange and persist refresh token securely.')
+    expect(taskMainline).toContain('[1] Reject mismatched state parameter with 400')
+    expect(taskMainline).not.toContain('[0] Exchange authorization code')
+    expect(taskMainline).toContain('src/auth/callback.ts')
+    expect(taskMainline).toContain('task_claim')
+    expect(taskMainline).toContain('task_handoff')
+    expect(taskMainline).toContain('不要调用 `task_dispatch`')
+    expect(taskMainline).toContain('不要调用 `requirement_update`')
+    expect(resolveNamingRuleContext(deps.registry, { session: { id: 's_task' } })).toBe('')
+
+    // Task session whose task was deleted/unbound still stays in task-execution framing, never coordinator.
+    const taskFallback = resolveSessionMainlineContext(deps, { session: { id: 's_task_no_id' } })
+    expect(taskFallback).toContain('[Workspace Hub · 任务执行会话]')
+    expect(taskFallback).not.toContain('[Workspace Hub · 需求统筹会话]')
+    expect(taskFallback).toContain('task_ready')
+    expect(taskFallback).toContain('task_handoff')
+    expect(resolveNamingRuleContext(deps.registry, { session: { id: 's_task_no_id' } })).toBe('')
+
+    // Legacy persisted record: role='coordinator' with taskId (no projectId) normalizes to task execution prompt.
+    const legacyTaskMainline = resolveSessionMainlineContext(deps, { session: { id: 's_legacy_coord_task' } })
+    expect(legacyTaskMainline).toContain('[Workspace Hub · 任务执行会话]')
+    expect(legacyTaskMainline).not.toContain('[Workspace Hub · 需求统筹会话]')
+    expect(legacyTaskMainline).toContain('Implement OAuth callback handler')
+    expect(legacyTaskMainline).toContain('task_handoff')
+    expect(resolveNamingRuleContext(deps.registry, { session: { id: 's_legacy_coord_task' } })).toBe('')
+
+    // Legacy persisted record: role='coordinator' with both projectId and taskId normalizes to project-focus prompt.
+    const legacyProjTaskMainline = resolveSessionMainlineContext(deps, { session: { id: 's_legacy_coord_proj_task' } })
+    expect(legacyProjTaskMainline).toContain('[Workspace Hub · 项目会话]')
+    expect(legacyProjTaskMainline).toContain('weather-web')
+    expect(legacyProjTaskMainline).toContain('Implement OAuth callback handler')
+    expect(resolveNamingRuleContext(deps.registry, { session: { id: 's_legacy_coord_proj_task' } })).toBe('')
   })
 
   it('registers both providers via ctx.inject with interpolate: false and disposes cleanly', () => {

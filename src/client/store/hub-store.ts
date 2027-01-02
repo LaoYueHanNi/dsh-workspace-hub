@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react'
-import { isVisibleSession } from '../../shared/session-tree.ts'
+import { isVisibleSession, normalizeManagedSessionRole } from '../../shared/session-tree.ts'
 import type {
   HubDomainEvent,
   HubRpcAction,
@@ -775,7 +775,7 @@ export class HubClientStore {
         }),
         panelId: record.panelId,
         ...(record.requirementId !== undefined ? { requirementId: record.requirementId } : {}),
-        role: record.role,
+        role: normalizeManagedSessionRole(record),
         status,
         record,
         ...(runtime !== undefined ? { runtime } : {}),

@@ -4,6 +4,7 @@ import type {
   SessionToolsMessageSentEvent,
 } from '../shared/types.ts'
 import { matchProjectByCwd } from '../shared/naming.ts'
+import { normalizeManagedSessionRole, resolveRequirementSessionRole } from '../shared/session-tree.ts'
 import type {
   DshAdapterLike,
   DshHostContextLike,
@@ -266,9 +267,24 @@ export class SessionBridge implements SessionBridgeLike {
         const needsProject = existing.projectId === undefined && matchedProjectId !== undefined
         const needsTask = existing.taskId === undefined && eventTaskId !== undefined
         const needsWorkspace = existing.workspaceId === undefined && Boolean(event.workspaceId)
-        if (needsParent || needsProject || needsTask || needsWorkspace) {
+        const upgradeAuto = existing.source === 'workspace-auto'
+        const reclassifyCoordinator = !upgradeAuto
+          && needsTask
+          && normalizeManagedSessionRole(existing) === 'coordinator'
+        if (needsParent || needsProject || needsTask || needsWorkspace || upgradeAuto) {
+          const nextRole = upgradeAuto
+            ? ('derived' as const)
+            : reclassifyCoordinator
+              ? resolveRequirementSessionRole({
+                  projectId: needsProject ? matchedProjectId : existing.projectId,
+                  taskId: eventTaskId,
+                  currentRole: existing.role,
+                })
+              : undefined
           const updated = await this.deps.registry.updateSession(event.toSessionId, {
             ...(needsParent ? { parentSessionId: event.fromSessionId } : {}),
+            ...(upgradeAuto ? { role: 'derived' as const, source: 'session-tools-event' as const } : {}),
+            ...(!upgradeAuto && nextRole !== undefined ? { role: nextRole } : {}),
             ...(needsProject ? { projectId: matchedProjectId } : {}),
             ...(needsTask ? { taskId: eventTaskId } : {}),
             ...(needsWorkspace ? { workspaceId: event.workspaceId } : {}),

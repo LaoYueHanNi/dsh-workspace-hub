@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { filterVisibleSessions } from '../../shared/session-tree.ts'
+import {
+  filterVisibleSessions,
+  normalizeManagedSessionRole,
+  SESSION_ROLE_ORDER,
+} from '../../shared/session-tree.ts'
 import type {
   ArtifactEntry,
   ManagedSessionRecord,
-  ManagedSessionRole,
   RequirementStatus,
   WorkTaskView,
 } from '../../shared/types.ts'
@@ -29,13 +32,6 @@ export interface ChatRequirementCardProps {
 }
 
 const MAX_ARTIFACT_SHORTCUTS = 6
-
-const ROLE_ORDER: Readonly<Record<ManagedSessionRole, number>> = {
-  discussion: 0,
-  coordinator: 1,
-  'project-focus': 2,
-  derived: 3,
-}
 
 function getStatusBadgeClass(status: RequirementStatus): string {
   switch (status) {
@@ -153,7 +149,8 @@ export function ChatRequirementCard({
     return visible
       .filter(item => snapshot.sessionRuntime[item.sessionId]?.archived !== true)
       .sort((a, b) => {
-        const roleDiff = ROLE_ORDER[a.role] - ROLE_ORDER[b.role]
+        const roleDiff = SESSION_ROLE_ORDER[normalizeManagedSessionRole(a)]
+          - SESSION_ROLE_ORDER[normalizeManagedSessionRole(b)]
         if (roleDiff !== 0) return roleDiff
         return a.boundAt - b.boundAt
       })
@@ -300,7 +297,7 @@ export function ChatRequirementCard({
             {siblingSessions.map((sib) => {
               const runtime = snapshot.sessionRuntime[sib.sessionId]
               const liveStatus = store.getSessionLiveStatus(sib.sessionId)
-              const roleKey = `session.role.${sib.role}` as LocaleKey
+              const roleKey = `session.role.${normalizeManagedSessionRole(sib)}` as LocaleKey
               const liveKey = `session.live.${liveStatus}` as LocaleKey
               const title = resolveSessionDisplayTitle(sib.sessionId, {
                 record: sib,

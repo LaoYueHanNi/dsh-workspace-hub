@@ -17,6 +17,7 @@ import {
   detectBatchWriteScopeCollisions,
   validateTaskDag,
 } from '../../shared/dag.ts'
+import { normalizeManagedSessionRole } from '../../shared/session-tree.ts'
 import type {
   DshAdapterLike,
   HubEventBusLike,
@@ -579,7 +580,7 @@ export class TaskService implements TaskServiceLike {
 
   /**
    * Unified task claim primitive used by both `task.dispatch` (human UI / coordinator)
-   * and `task_claim` (project-focus / derived Agent sessions).
+   * and `task_claim` (task / project-focus / derived Agent sessions).
    */
   async claimTask(input: {
     requirementId: string
@@ -686,13 +687,15 @@ export class TaskService implements TaskServiceLike {
       return { taskView: afterViews.find(v => v.id === existing.id)!, afterViews }
     })
 
-    // Ensure the claiming session record also carries taskId when missing.
+    // Ensure non-coordinator claiming sessions also carry taskId when missing.
+    // Coordinator sessions stay unbound from any single task so they retain coordinator framing.
     const existingSession = this.deps.registry.getSnapshot().sessions[sessionId]
     if (
       existingSession !== undefined
       && existingSession.scope === 'requirement'
       && existingSession.requirementId === req.id
       && existingSession.taskId === undefined
+      && normalizeManagedSessionRole(existingSession) !== 'coordinator'
     ) {
       const updatedSession = await this.deps.registry.updateSession(sessionId, { taskId: input.taskId })
       if (updatedSession !== undefined) {

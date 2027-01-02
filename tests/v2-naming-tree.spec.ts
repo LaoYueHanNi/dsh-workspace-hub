@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest'
+import { createTranslator } from '../src/client/locales.ts'
+import { resolveSessionDisplayTitle } from '../src/client/session-display.ts'
 import { extractMermaidBlocks, parseMermaidFlowchart, parseMermaidGantt } from '../src/shared/mermaid.ts'
 import {
   buildDefaultRequirementDirName,
@@ -18,6 +20,9 @@ import {
   filterVisibleSessions,
   flattenSessionTree,
   isVisibleSession,
+  normalizeManagedSessionRole,
+  partitionRequirementSessionRoots,
+  resolveRequirementSessionRole,
 } from '../src/shared/session-tree.ts'
 import type { ManagedSessionRecord, Requirement, SessionRuntimeInfo } from '../src/shared/types.ts'
 
@@ -190,6 +195,64 @@ describe('v2 session visibility & lineage tree', () => {
       { id: 's-focus', depth: 0, hasChildren: false, orphanParent: false },
       { id: 's-orphan', depth: 0, hasChildren: false, orphanParent: true },
     ])
+  })
+
+  it('partitions task sessions out of coordinator section and renders "T-1 · 任务" / "T-1 · Task" labels (including legacy coordinator+taskId)', () => {
+    const tZh = createTranslator(undefined, 'zh')
+    const tEn = createTranslator(undefined, 'en')
+
+    expect(resolveRequirementSessionRole({ projectId: 'p1', taskId: 'T-1' })).toBe('project-focus')
+    expect(resolveRequirementSessionRole({ taskId: 'T-1' })).toBe('task')
+    expect(resolveRequirementSessionRole({})).toBe('coordinator')
+    expect(resolveRequirementSessionRole({ taskId: 'T-1', currentRole: 'derived' })).toBe('derived')
+
+    const mixedRecords: ManagedSessionRecord[] = [
+      { sessionId: 'session-11111111-aaaa', scope: 'requirement', panelId: 'p-1', requirementId: 'r-1', role: 'coordinator', source: 'hub-ui', boundAt: 100 },
+      { sessionId: 'session-22222222-bbbb', scope: 'requirement', panelId: 'p-1', requirementId: 'r-1', role: 'task', taskId: 'T-1', source: 'task-dispatch', boundAt: 200 },
+      { sessionId: 'session-33333333-cccc', scope: 'requirement', panelId: 'p-1', requirementId: 'r-1', role: 'coordinator', taskId: 'T-2', source: 'task-dispatch', boundAt: 250 },
+      { sessionId: 'session-44444444-dddd', scope: 'requirement', panelId: 'p-1', requirementId: 'r-1', role: 'project-focus', projectId: 'proj-1', taskId: 'T-3', source: 'task-dispatch', boundAt: 300 },
+      { sessionId: 'session-55555555-eeee', scope: 'requirement', panelId: 'p-1', requirementId: 'r-1', role: 'derived', parentSessionId: 'session-22222222-bbbb', source: 'session-tools-event', boundAt: 350 },
+    ]
+    const mixedRuntime: Record<string, SessionRuntimeInfo> = {
+      'session-11111111-aaaa': { sessionId: 'session-11111111-aaaa', title: 'session-11111111-aaaa', archived: false, pinned: false, active: false, blank: false, existsInHost: true },
+      'session-22222222-bbbb': { sessionId: 'session-22222222-bbbb', title: 'session-22222222-bbbb', archived: false, pinned: false, active: false, blank: false, existsInHost: true },
+      'session-33333333-cccc': { sessionId: 'session-33333333-cccc', title: 'session-33333333-cccc', archived: false, pinned: false, active: false, blank: false, existsInHost: true },
+      'session-44444444-dddd': { sessionId: 'session-44444444-dddd', title: 'session-44444444-dddd', archived: false, pinned: false, active: false, blank: false, existsInHost: true },
+      'session-55555555-eeee': { sessionId: 'session-55555555-eeee', title: 'session-55555555-eeee', archived: false, pinned: false, active: false, blank: false, existsInHost: true },
+    }
+
+    const roots = buildSessionTree(mixedRecords, { runtimeMap: mixedRuntime })
+    const { coordinators, others } = partitionRequirementSessionRoots(roots)
+
+    // Only the pure coordinator belongs to the coordinator section.
+    expect(coordinators.map(n => n.record.sessionId)).toEqual(['session-11111111-aaaa'])
+    // Project-focus, task, and legacy coordinator+taskId all move to others (sorted by role order).
+    expect(others.map(n => n.record.sessionId)).toEqual([
+      'session-44444444-dddd',
+      'session-22222222-bbbb',
+      'session-33333333-cccc',
+    ])
+    // Child derived session stays attached under its task parent.
+    expect(others[1]?.children.map(c => c.record.sessionId)).toEqual(['session-55555555-eeee'])
+    expect(normalizeManagedSessionRole(mixedRecords[2]!)).toBe('task')
+
+    // Display titles fallback to "T-1 · 任务" / "T-1 · Task" (never "T-1 · 统筹") when tasks are unloaded.
+    expect(resolveSessionDisplayTitle('session-22222222-bbbb', {
+      record: mixedRecords[1],
+      runtime: mixedRuntime['session-22222222-bbbb'],
+      t: tZh,
+    })).toBe('T-1 · 任务')
+    expect(resolveSessionDisplayTitle('session-22222222-bbbb', {
+      record: mixedRecords[1],
+      runtime: mixedRuntime['session-22222222-bbbb'],
+      t: tEn,
+    })).toBe('T-1 · Task')
+    // Legacy coordinator+taskId record also renders as "T-2 · 任务".
+    expect(resolveSessionDisplayTitle('session-33333333-cccc', {
+      record: mixedRecords[2],
+      runtime: mixedRuntime['session-33333333-cccc'],
+      t: tZh,
+    })).toBe('T-2 · 任务')
   })
 
   it('migrates zero-dependency Mermaid parser intact under src/shared/mermaid.ts', () => {

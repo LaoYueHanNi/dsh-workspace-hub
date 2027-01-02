@@ -28,6 +28,10 @@ import {
   slugifyBranchName,
 } from '../../shared/naming.ts'
 import {
+  normalizeManagedSessionRole,
+  resolveRequirementSessionRole,
+} from '../../shared/session-tree.ts'
+import {
   allowedTargets,
   canTransition,
   INITIAL_REQUIREMENT_STATUSES,
@@ -505,9 +509,12 @@ export class RequirementService implements RequirementServiceLike {
           && session.projectId !== undefined
           && removedIds.has(session.projectId)
         ) {
+          const nextRole = session.role === 'project-focus'
+            ? resolveRequirementSessionRole({ projectId: null, taskId: session.taskId, currentRole: session.role })
+            : undefined
           const updatedSession = await this.deps.registry.updateSession(session.sessionId, {
             projectId: null,
-            ...(session.role === 'project-focus' ? { role: 'coordinator' } : {}),
+            ...(nextRole !== undefined ? { role: nextRole } : {}),
           })
           if (updatedSession !== undefined) {
             this.deps.eventBus.publish({ kind: 'session.changed', record: updatedSession })
@@ -659,7 +666,10 @@ export class RequirementService implements RequirementServiceLike {
     }
 
     const explicitTitle = input.title?.trim()
-    let role: 'coordinator' | 'project-focus' = 'coordinator'
+    const role = resolveRequirementSessionRole({
+      projectId: effectiveProjectId,
+      taskId: input.taskId,
+    })
     let focusProject: RequirementProjectRef | undefined
 
     if (effectiveProjectId !== undefined) {
@@ -672,7 +682,6 @@ export class RequirementService implements RequirementServiceLike {
           { requirementId: req.id, projectId: effectiveProjectId },
         )
       }
-      role = 'project-focus'
       focusProject = proj
     }
 
@@ -704,17 +713,17 @@ export class RequirementService implements RequirementServiceLike {
     }
 
     if (options.reuseBlankDraft !== false && (explicitTitle === undefined || explicitTitle === '')) {
-      // Only plain requirement coordinator sessions (no taskId) may adopt an unbound workspace draft.
-      // Project-focus and task-scoped sessions must only reuse a draft already bound to the exact same role/project/task,
+      // Only plain requirement coordinator sessions (no projectId, no taskId) may adopt an unbound workspace draft.
+      // Project-focus and task sessions must only reuse a draft already bound to the exact same role/project/task,
       // and never reuse a session already claimed as the task's ownerSessionId (e.g. recently auto-prompted).
-      const requireBoundRecord = role === 'project-focus' || input.taskId !== undefined
+      const requireBoundRecord = role !== 'coordinator' || input.taskId !== undefined
       const reusable = await this.findReusableBlankSession(
         targetWorkspaceId,
         record => (requireBoundRecord ? record !== undefined : true)
           && (record === undefined
             || (record.scope === 'requirement'
               && record.requirementId === req.id
-              && record.role === role
+              && normalizeManagedSessionRole(record) === role
               && (record.projectId ?? undefined) === (effectiveProjectId ?? undefined)
               && (record.taskId ?? undefined) === (input.taskId ?? undefined)
               && (matchedTask === undefined || matchedTask.ownerSessionId !== record.sessionId))),
@@ -861,9 +870,14 @@ export class RequirementService implements RequirementServiceLike {
       const nextProjectId = input.projectId === null
         ? undefined
         : (input.projectId !== undefined ? input.projectId : existing.projectId)
-      const nextRole = existing.role === 'derived'
-        ? 'derived'
-        : (nextProjectId !== undefined ? 'project-focus' : 'coordinator')
+      const nextTaskId = input.taskId === null
+        ? undefined
+        : (input.taskId !== undefined ? input.taskId : existing.taskId)
+      const nextRole = resolveRequirementSessionRole({
+        projectId: nextProjectId,
+        taskId: nextTaskId,
+        currentRole: existing.role,
+      })
 
       const updated = await this.deps.registry.updateSession(input.sessionId, {
         role: nextRole,
@@ -878,13 +892,17 @@ export class RequirementService implements RequirementServiceLike {
       record = updated
     } else {
       const effectiveProjectId = input.projectId === null ? undefined : input.projectId
+      const effectiveTaskId = input.taskId === null ? undefined : input.taskId
       const workspaceId = this.deps.dsh.resolveWorkspaceIdForSession(input.sessionId)
       record = await this.deps.registry.bindSession({
         sessionId: input.sessionId,
         scope: 'requirement',
         panelId: req.panelId,
         requirementId: req.id,
-        role: effectiveProjectId !== undefined ? 'project-focus' : 'coordinator',
+        role: resolveRequirementSessionRole({
+          projectId: effectiveProjectId,
+          taskId: effectiveTaskId,
+        }),
         ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
         ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
         source: 'manual-bind',

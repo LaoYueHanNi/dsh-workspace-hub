@@ -8,6 +8,9 @@ Status: implemented
 
 ## Decision
 
+> [!NOTE]
+> 本决策中的需求会话角色边界已于 2027-01-02 由 [DR: 独立 `task` 任务会话角色与存量派发记录迁移](../implemented/2027-01-02-task-session-role.md) 细化：绑定 `taskId` 但无 `projectId` 的任务执行会话独立为 `task` 角色并获得专属任务执行主线，仅真正无任务的 `coordinator` 会话接收需求统筹主线与面板 `namingRule`。
+
 扩展 `workspace-hub/session-mainline` 上下文，对 `scope === 'requirement' && role === 'coordinator'` 的会话无条件注入「需求统筹会话主线」，明确：
 
 - 当前需求已立项，主目录是需求公共产物目录，工作区同时挂载全部关联子项目；

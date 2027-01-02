@@ -831,4 +831,143 @@ describe('V2 Host Domain Services (Panel, Requirement, Task, Delivery, HubRuntim
     const tasksAfterProjRemove = (await env.services.tasks.listTasks({ requirementId: requirement.id })).tasks
     expect(tasksAfterProjRemove.every(t => t.projectId === undefined)).toBe(true)
   })
+
+  it('assigns dedicated "task" role for project-less tasks across dispatch, createSession, bind/rebind, project removal, deleteTask, and claimTask', async () => {
+    const root = await makeTempDir()
+    const repoApi = join(root, 'api')
+    await mkdir(repoApi, { recursive: true })
+
+    const env = setupRuntime({ enablePromptDispatch: true })
+    const { panel } = await env.services.panels.createPanel({
+      name: 'Market Analytics',
+      panelRoot: join(root, 'panel-analytics'),
+      projects: [{ id: 'proj_api', name: 'api', path: repoApi }],
+    })
+
+    // 1. Requirement with NO attached projects (exact reproducer from issue report).
+    const { requirement: reqNoProj } = await env.services.requirements.createRequirement({
+      panelId: panel.id,
+      title: '插件市场数据分析（长期）',
+      status: 'in_progress',
+      projectIds: [],
+      initialTasks: [
+        { title: 'npm 数据接口调研' },
+        { title: '全市场插件清单与 npm 映射' },
+      ],
+    })
+
+    const coord = await env.services.requirements.createSession({ requirementId: reqNoProj.id })
+    expect(coord.record.role).toBe('coordinator')
+    expect(coord.record.taskId).toBeUndefined()
+
+    // Dispatch ready tasks without projectId -> role MUST be 'task', never 'coordinator'.
+    const dispatched = await env.services.tasks.dispatchTasks({
+      requirementId: reqNoProj.id,
+      taskIds: ['T-1', 'T-2'],
+      autoPrompt: true,
+    })
+    expect(dispatched.failed).toEqual([])
+    expect(dispatched.dispatched).toHaveLength(2)
+    for (const item of dispatched.dispatched) {
+      expect(item.record.role).toBe('task')
+      expect(item.record.source).toBe('task-dispatch')
+      expect(item.record.projectId).toBeUndefined()
+      expect(item.workspaceId).toBe(reqNoProj.workspaceId)
+    }
+
+    // Deleting a task clears dangling taskId while preserving 'task' role (never silently promotes to coordinator).
+    const t2Sid = dispatched.dispatched.find(d => d.taskId === 'T-2')!.sessionId
+    await env.services.tasks.deleteTask({ requirementId: reqNoProj.id, taskId: 'T-2' })
+    expect(env.registry.getSnapshot().sessions[t2Sid]?.taskId).toBeUndefined()
+    expect(env.registry.getSnapshot().sessions[t2Sid]?.role).toBe('task')
+
+    // Rebinding via bindOrUnbindSession transitions roles cleanly:
+    // - clearing taskId on a 'task' session -> 'coordinator'
+    // - setting taskId on a 'coordinator' session -> 'task'
+    // - manual-bind of an unbound session with only taskId -> 'task'
+    const backToCoord = await env.services.requirements.bindOrUnbindSession({
+      requirementId: reqNoProj.id,
+      sessionId: t2Sid,
+      action: 'bind',
+      taskId: null,
+    })
+    expect(backToCoord.record?.role).toBe('coordinator')
+
+    const promotedToTask = await env.services.requirements.bindOrUnbindSession({
+      requirementId: reqNoProj.id,
+      sessionId: t2Sid,
+      action: 'bind',
+      taskId: 'T-1',
+    })
+    expect(promotedToTask.record?.role).toBe('task')
+    expect(promotedToTask.record?.taskId).toBe('T-1')
+
+    const manualTaskBind = await env.services.requirements.bindOrUnbindSession({
+      requirementId: reqNoProj.id,
+      sessionId: 'sess_manual_task',
+      action: 'bind',
+      taskId: 'T-1',
+    })
+    expect(manualTaskBind.record?.role).toBe('task')
+    expect(manualTaskBind.record?.taskId).toBe('T-1')
+
+    // Coordinator calling claimTask directly does NOT pollute coordinator record with taskId.
+    const addedTask = await env.services.tasks.upsertTasks({
+      requirementId: reqNoProj.id,
+      items: [{ title: 'Quick check task' }],
+    })
+    const addedTaskId = addedTask.changedTasks[0]!.id
+    const claimedByCoord = await env.services.tasks.claimTask({
+      requirementId: reqNoProj.id,
+      taskId: addedTaskId,
+      sessionId: coord.sessionId,
+    })
+    expect(claimedByCoord.task.ownerSessionId).toBe(coord.sessionId)
+    expect(env.registry.getSnapshot().sessions[coord.sessionId]?.role).toBe('coordinator')
+    expect(env.registry.getSnapshot().sessions[coord.sessionId]?.taskId).toBeUndefined()
+
+    // 2. Requirement WITH attached project:
+    // - task with projectId stays 'project-focus'
+    // - removing the attached project downgrades project-focus+taskId -> 'task' and project-focus(no task) -> 'coordinator'
+    const { requirement: reqWithProj } = await env.services.requirements.createRequirement({
+      panelId: panel.id,
+      title: 'With Project',
+      status: 'in_progress',
+      projectIds: ['proj_api'],
+      initialTasks: [
+        { title: 'API task', projectId: 'proj_api' },
+        { title: 'Cross-cutting task' },
+      ],
+    })
+
+    const dispMixed = await env.services.tasks.dispatchTasks({
+      requirementId: reqWithProj.id,
+      taskIds: ['T-1', 'T-2'],
+      autoPrompt: true,
+    })
+    const apiTaskSess = dispMixed.dispatched.find(d => d.taskId === 'T-1')!
+    const genericTaskSess = dispMixed.dispatched.find(d => d.taskId === 'T-2')!
+    expect(apiTaskSess.record.role).toBe('project-focus')
+    expect(apiTaskSess.record.projectId).toBe('proj_api')
+    expect(genericTaskSess.record.role).toBe('task')
+    expect(genericTaskSess.record.projectId).toBeUndefined()
+
+    const plainProjectSess = await env.services.requirements.createSession({
+      requirementId: reqWithProj.id,
+      projectId: 'proj_api',
+    })
+    expect(plainProjectSess.record.role).toBe('project-focus')
+
+    await env.services.requirements.updateRequirement({
+      requirementId: reqWithProj.id,
+      removeProjectIds: ['proj_api'],
+    })
+    expect(env.registry.getSnapshot().sessions[apiTaskSess.sessionId]).toMatchObject({
+      role: 'task',
+      taskId: 'T-1',
+    })
+    expect(env.registry.getSnapshot().sessions[apiTaskSess.sessionId]?.projectId).toBeUndefined()
+    expect(env.registry.getSnapshot().sessions[plainProjectSess.sessionId]?.role).toBe('coordinator')
+    expect(env.registry.getSnapshot().sessions[plainProjectSess.sessionId]?.projectId).toBeUndefined()
+  })
 })

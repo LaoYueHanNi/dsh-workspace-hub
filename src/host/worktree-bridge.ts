@@ -620,7 +620,7 @@ export async function grantRequirementWorktreeSandboxRoots(
 /**
  * Install the linked worktree `.git` common-dir sandbox write grant hook on the host context.
  * Resolves linked worktree directories directly from the session's DSH workspace resources
- * (and session cwd) so coordinator, project-focus, and derived sessions all receive grants.
+ * (and session cwd) so coordinator, task, project-focus, and derived sessions all receive grants.
  */
 export function installWorktreeSandboxAccess(
   ctx: DshHostContextLike,

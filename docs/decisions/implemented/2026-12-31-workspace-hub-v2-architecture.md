@@ -18,7 +18,7 @@ Status: implemented
 ## Decision
 
 > [!NOTE]
-> 本决策中的任务派发与认领设计已于 2027-01-01 由 [DR: 统一任务派发与认领闭环](../implemented/2027-01-01-unified-task-dispatch.md) 取代；任务 6 状态枚举设计已于 2027-01-01 由 [DR: 任务状态精简为四态并支持 blockedReason 与已有取消依赖宽容校验](../implemented/2027-01-01-work-task-status-simplification.md) 取代。
+> 本决策中的任务派发与认领设计已于 2027-01-01 由 [DR: 统一任务派发与认领闭环](../implemented/2027-01-01-unified-task-dispatch.md) 取代；任务 6 状态枚举设计已于 2027-01-01 由 [DR: 任务状态精简为四态并支持 blockedReason 与已有取消依赖宽容校验](../implemented/2027-01-01-work-task-status-simplification.md) 取代；4 类会话角色与 Prompt 注入模型已于 2027-01-02 由 [DR: 独立 `task` 任务会话角色与存量派发记录迁移](../implemented/2027-01-02-task-session-role.md) 扩展为 5 类角色（新增独立 `task` 任务执行会话）。
 
 Workspace Hub V2 采用彻底清零重写落地，直接启用 `version: 2` 存储与通信协议，不提供 V1 `store.json` 自动迁移与旧 RPC 兼容层：
 
@@ -46,7 +46,7 @@ Workspace Hub V2 采用彻底清零重写落地，直接启用 `version: 2` 存�
 4. **统一多 Agent 编排闭环（`src/host/agent-tools.ts`、`src/host/prompt-hook.ts`）**：
    - 提供 9 个 `host: 'independent'` Agent 工具：`panel_overview`、`requirement_create`、`requirement_update`、`requirement_session_bind`、`task_upsert`、`task_ready`、`task_dispatch`、`task_claim`、`task_handoff`；
    - 更新已有任务时 `task_upsert` 强制要求 `expectedRevision`，非负责会话调用 `task_handoff` 强制要求 `expectedRevision`；`panel_overview` 与 `task_upsert` 返回精简载荷，完整列表通过 `task_ready({ includeAll: true })` 获取；
-   - `prompt-hook.ts` 为 `panel-discussion`、`coordinator`、`project-focus`、`derived` 全部 4 类角色通过 `ctx.systemPrompt.context`（`interpolate: false`）注入动态上下文与面板 `namingRule`。
+   - `prompt-hook.ts` 为 `panel-discussion`、`coordinator`、`project-focus`、`task`、`derived` 全部 5 类角色通过 `ctx.systemPrompt.context`（`interpolate: false`）注入动态上下文，并为 `panel-discussion` 与 `coordinator` 注入面板 `namingRule`。
 5. **Schemastery 强校验 RPC、结构化警告、SSE 同步与两级导航界面（`src/shared/rpc-schema.ts`、`src/host/routes.ts`、`src/host/event-bus.ts`、`src/host/commands.ts`、`src/client/`）**：
    - `POST /api/workspace-hub/rpc` 覆盖 27 个强校验 RPC Action，全部由 `@deepseek-ai/schemastery` 运行时校验并返回结构化 `HubDomainError`（含字段路径）与结构化 `HubWarning[]`（由前端按语言翻译）；
    - `GET /api/workspace-hub/events` 提供带单调 `rev`、心跳保活与环形缓冲断线恢复的 SSE 增量事件流；客户端启动时先完成首次 `state.get` 获取 `rev` 再带 `sinceRev` 建立 SSE，避免启动竞态丢事件；

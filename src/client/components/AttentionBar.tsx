@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { formatPathCompact } from '../../shared/naming.ts'
+import { normalizeManagedSessionRole } from '../../shared/session-tree.ts'
 import type { ManagedSessionRole, Requirement } from '../../shared/types.ts'
 import type { HubConnectionState } from '../api.ts'
 import type { LocaleKey } from '../locales.ts'
@@ -23,6 +24,7 @@ const ROLE_LABEL_KEY: Readonly<Record<ManagedSessionRole, LocaleKey>> = {
   discussion: 'session.role.discussion',
   coordinator: 'session.role.coordinator',
   'project-focus': 'session.role.project-focus',
+  task: 'session.role.task',
   derived: 'session.role.derived',
 }
 
@@ -139,7 +141,7 @@ export function AttentionBar({
               <span className={css.dropdownItemTitle}>{displayTitle}</span>
               <span className={css.dropdownItemSub}>
                 {req !== undefined ? `${req.title} · ` : ''}
-                {t(ROLE_LABEL_KEY[item.role])}
+                {t(ROLE_LABEL_KEY[normalizeManagedSessionRole(item.record)])}
               </span>
             </span>
           </button>

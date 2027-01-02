@@ -15,6 +15,7 @@ import {
   type SessionArchiveBatch,
 } from '../../shared/types.ts'
 import { normalizePath } from '../../shared/naming.ts'
+import { normalizeManagedSessionRole } from '../../shared/session-tree.ts'
 import type {
   BindSessionStoreInput,
   RegistrySnapshot,
@@ -84,15 +85,30 @@ function validateRegistryShard(parsed: unknown): RegistryShardData {
   }
 }
 
-function validateSessionsShard(parsed: unknown): SessionsShardData {
+function validateSessionsShard(parsed: unknown): { data: SessionsShardData; migrated: boolean } {
   if (!isRecord(parsed)) throw new Error('sessions.json root must be a JSON object')
   if (parsed.version !== HUB_SCHEMA_VERSION) {
     throw new Error(`Unsupported sessions.json version: ${String(parsed.version)}`)
   }
   if (!isRecord(parsed.sessions)) throw new Error('sessions.json sessions must be an object')
+  const sessions: Record<string, ManagedSessionRecord> = {}
+  let migrated = false
+  for (const [id, raw] of Object.entries(parsed.sessions)) {
+    const record = raw as ManagedSessionRecord
+    const normalizedRole = normalizeManagedSessionRole(record)
+    if (normalizedRole !== record.role) {
+      sessions[id] = { ...record, role: normalizedRole }
+      migrated = true
+    } else {
+      sessions[id] = record
+    }
+  }
   return {
-    version: HUB_SCHEMA_VERSION,
-    sessions: parsed.sessions as Record<string, ManagedSessionRecord>,
+    data: {
+      version: HUB_SCHEMA_VERSION,
+      sessions,
+    },
+    migrated,
   }
 }
 
@@ -194,6 +210,7 @@ export class RegistryStore implements RegistryStoreLike {
   private readonly sessionsShard: FileShardStore<SessionsShardData>
   private readonly archivesShard: FileShardStore<ArchivesShardData>
   private readonly now: () => number
+  private sessionsMigratedOnLoad = false
 
   constructor(storeDir: string, options?: RegistryStoreOptions) {
     this.storeDir = resolve(storeDir)
@@ -210,7 +227,13 @@ export class RegistryStore implements RegistryStoreLike {
     this.sessionsShard = new FileShardStore<SessionsShardData>({
       filePath: join(this.storeDir, 'sessions.json'),
       createInitial: () => ({ version: HUB_SCHEMA_VERSION, sessions: {} }),
-      validate: validateSessionsShard,
+      validate: (parsed) => {
+        const res = validateSessionsShard(parsed)
+        if (res.migrated) {
+          this.sessionsMigratedOnLoad = true
+        }
+        return res.data
+      },
       ...warningOpt,
     })
 
@@ -228,11 +251,24 @@ export class RegistryStore implements RegistryStoreLike {
       this.sessionsShard.load(),
       this.archivesShard.load(),
     ])
+    let sessions = sess.sessions
+    if (this.sessionsMigratedOnLoad) {
+      this.sessionsMigratedOnLoad = false
+      sessions = await this.sessionsShard.mutate((draft) => {
+        for (const [id, record] of Object.entries(draft.sessions)) {
+          const normalizedRole = normalizeManagedSessionRole(record)
+          if (normalizedRole !== record.role) {
+            draft.sessions[id] = { ...record, role: normalizedRole }
+          }
+        }
+        return structuredClone(draft.sessions)
+      })
+    }
     return {
       version: HUB_SCHEMA_VERSION,
       panels: reg.panels,
       requirements: reg.requirements,
-      sessions: sess.sessions,
+      sessions,
       archiveBatches: arch.archiveBatches,
     }
   }
@@ -648,6 +684,7 @@ export class RegistryStore implements RegistryStoreLike {
           if (trimmed !== '') merged.workspaceId = trimmed
         }
 
+        merged.role = normalizeManagedSessionRole(merged)
         draft.sessions[sessionId] = merged
         return structuredClone(merged)
       }
@@ -670,6 +707,7 @@ export class RegistryStore implements RegistryStoreLike {
         ...(cleanWorkspaceId !== undefined && cleanWorkspaceId !== '' ? { workspaceId: cleanWorkspaceId } : {}),
         boundAt: input.boundAt ?? now,
       }
+      record.role = normalizeManagedSessionRole(record)
       draft.sessions[sessionId] = record
       return structuredClone(record)
     })
@@ -718,6 +756,7 @@ export class RegistryStore implements RegistryStoreLike {
         else existing.workspaceId = trimmed
       }
 
+      existing.role = normalizeManagedSessionRole(existing)
       return structuredClone(existing)
     })
   }

@@ -100,6 +100,33 @@ describe('SessionBridge V2 (taskId pass-through, envelope fallback, workspace/ch
     expect(stolen).toBe(false)
     expect(registry.getSnapshot().sessions['sess_child_1']?.requirementId).toBe(req1.id)
     expect(registry.getSnapshot().sessions['sess_child_1']?.taskId).toBe('T-7')
+
+    // Race protection: if Channel 2a already auto-adopted a child as workspace-auto coordinator,
+    // session-tools/session-created upgrades it to derived instead of leaving coordinator+taskId.
+    await registry.bindSession({
+      sessionId: 'sess_auto_race',
+      scope: 'requirement',
+      panelId: panel.id,
+      requirementId: req1.id,
+      role: 'coordinator',
+      source: 'workspace-auto',
+      workspaceId: req1.workspaceId,
+    })
+    const upgraded = await bridge.handleSessionToolsCreated({
+      fromSessionId: 'sess_coord',
+      toSessionId: 'sess_auto_race',
+      workspaceId: req1.workspaceId,
+      cwd: req1.dirPath,
+      taskId: 'T-8',
+      createdAt: Date.now(),
+    })
+    expect(upgraded).toBe(true)
+    expect(registry.getSnapshot().sessions['sess_auto_race']).toMatchObject({
+      role: 'derived',
+      source: 'session-tools-event',
+      parentSessionId: 'sess_coord',
+      taskId: 'T-8',
+    })
   })
 
   it('tracks workspace/changes events via session/event, upgrades envelope fallback, and emits session.removed on deletion', async () => {

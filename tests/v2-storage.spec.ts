@@ -328,6 +328,94 @@ describe('V2 Storage Engine & ArtifactsService', () => {
       expect(store.getSnapshot().requirements).toHaveLength(0)
       expect(Object.keys(store.getSnapshot().sessions)).toHaveLength(0)
     })
+
+    it('auto-migrates legacy coordinator+taskId session records on load and persists the cleaned shard atomically', async () => {
+      const storeDir = join(tempRoot, 'hub-legacy-session-roles')
+      await mkdir(storeDir, { recursive: true })
+      await writeFile(
+        join(storeDir, 'sessions.json'),
+        JSON.stringify(
+          {
+            version: 2,
+            sessions: {
+              s_coord_plain: {
+                sessionId: 's_coord_plain',
+                scope: 'requirement',
+                panelId: 'p1',
+                requirementId: 'req_1',
+                role: 'coordinator',
+                source: 'hub-ui',
+                boundAt: 100,
+              },
+              s_legacy_task: {
+                sessionId: 's_legacy_task',
+                scope: 'requirement',
+                panelId: 'p1',
+                requirementId: 'req_1',
+                role: 'coordinator',
+                taskId: 'T-1',
+                source: 'task-dispatch',
+                boundAt: 200,
+              },
+              s_legacy_proj_task: {
+                sessionId: 's_legacy_proj_task',
+                scope: 'requirement',
+                panelId: 'p1',
+                requirementId: 'req_1',
+                role: 'coordinator',
+                projectId: 'proj_1',
+                taskId: 'T-2',
+                source: 'task-dispatch',
+                boundAt: 300,
+              },
+              s_derived_task: {
+                sessionId: 's_derived_task',
+                scope: 'requirement',
+                panelId: 'p1',
+                requirementId: 'req_1',
+                role: 'derived',
+                taskId: 'T-3',
+                parentSessionId: 's_coord_plain',
+                source: 'session-tools-event',
+                boundAt: 400,
+              },
+            },
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      )
+
+      const store = new RegistryStore(storeDir)
+      const snap = await store.load()
+      expect(snap.sessions.s_coord_plain?.role).toBe('coordinator')
+      expect(snap.sessions.s_legacy_task?.role).toBe('task')
+      expect(snap.sessions.s_legacy_proj_task?.role).toBe('project-focus')
+      expect(snap.sessions.s_derived_task?.role).toBe('derived')
+
+      // Persisted sessions.json is updated on disk with backup created.
+      const persisted = JSON.parse(await readFile(join(storeDir, 'sessions.json'), 'utf8')) as {
+        sessions: Record<string, { role: string }>
+      }
+      expect(persisted.sessions.s_coord_plain?.role).toBe('coordinator')
+      expect(persisted.sessions.s_legacy_task?.role).toBe('task')
+      expect(persisted.sessions.s_legacy_proj_task?.role).toBe('project-focus')
+      expect(persisted.sessions.s_derived_task?.role).toBe('derived')
+      await expect(stat(join(storeDir, 'sessions.json.bak'))).resolves.toBeDefined()
+
+      // bindSession and updateSession guard against re-introducing coordinator+taskId.
+      const guarded = await store.bindSession({
+        sessionId: 's_guarded',
+        scope: 'requirement',
+        panelId: 'p1',
+        requirementId: 'req_1',
+        role: 'coordinator',
+        taskId: 'T-9',
+        source: 'manual-bind',
+      })
+      expect(guarded.role).toBe('task')
+    })
   })
 
   describe('TaskStore (manifest.json + tasks.jsonl)', () => {

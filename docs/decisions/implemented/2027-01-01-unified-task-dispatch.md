@@ -19,10 +19,10 @@ Workspace Hub V2 落地后，人和 Agent 派发任务走了两条不对称的�
    - `TaskService.dispatchTasks` 逐项预检任务资格（`task-not-ready` / `task-already-claimed`）、使用进程内 per-task 并发锁 + `expectedRevision` CAS 抢占，单条失败收拢到 `failed: TaskDispatchFailure[]` 而继续处理其余任务；会话创建成功但 `promptSession` 失败时保留会话关联并回退任务状态；`finally` 中按需发一次 `tasks.changed`；事件 `session.changed` 不再伪造 `runtime`。
 2. **新增两个 Agent 工具（`src/host/agent-tools.ts`）**：
    - `task_dispatch`：供统筹会话派发一个或多个就绪任务，返回 `{ dispatched, failed, warnings }`，支持 `autoPrompt`（默认 `true`）、`customPromptPrefix` 与 `reassign`。
-   - `task_claim`：供项目会话和子会话在动手前显式认领任务（自动推断 `requirementId` 和 `taskId`）。
+   - `task_claim`：供任务会话、项目会话和子会话在动手前显式认领任务（自动推断 `requirementId` 和 `taskId`）；统筹会话本身不因认领任务被写入 `taskId`（详见 [DR: 独立 `task` 任务会话角色与存量派发记录迁移](../implemented/2027-01-02-task-session-role.md)）。
 3. **同步 Prompt 约束（`src/host/prompt-hook.ts`）**：
    - 统筹会话改为优先使用 `task_dispatch` 派发任务，`session_create` / `session_send` 仅用于与任务无关的临时协作；
-   - 项目会话和子会话明确指引动手前先调用 `task_claim`。
+   - 任务会话、项目会话和子会话明确指引动手前先调用 `task_claim`。
 4. **保留 `dsh-session-tools` 收编通道作为兜底**：不破坏与外部插件的零强依赖软联动。
 
 ## Alternatives considered

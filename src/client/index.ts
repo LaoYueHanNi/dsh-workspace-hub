@@ -8,7 +8,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
-import { filterVisibleSessions } from '../shared/session-tree.ts'
+import { filterVisibleSessions, normalizeManagedSessionRole } from '../shared/session-tree.ts'
 import { buildSessionFileAddress } from './api.ts'
 import { ChatRequirementCard } from './components/ChatRequirementCard.tsx'
 import { createTranslator, en, NS, zh, type LocaleKey } from './locales.ts'
@@ -364,7 +364,7 @@ export function apply(ctx: ClientContext): void {
               : liveStatus === 'failed'
                 ? 'activity.siblingFailed'
                 : 'activity.siblingRunning'
-            const roleLabel = tr(`session.role.${sib.role}` as LocaleKey)
+            const roleLabel = tr(`session.role.${normalizeManagedSessionRole(sib)}` as LocaleKey)
             const description: string[] = requirement !== undefined
               ? [requirement.title, roleLabel]
               : [roleLabel]

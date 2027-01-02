@@ -249,6 +249,7 @@
   "session.role.discussion": "Discussion",
   "session.role.coordinator": "Coordinator",
   "session.role.project-focus": "Project",
+  "session.role.task": "Task",
   "session.role.derived": "Sub-session",
   "session.live.attention": "Waiting",
   "session.live.failed": "Failed",

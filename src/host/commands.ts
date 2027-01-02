@@ -6,6 +6,7 @@ import type {
   HubRuntimeServices,
 } from './contracts.ts'
 import { isHubDomainError } from './errors.ts'
+import { normalizeManagedSessionRole } from '../shared/session-tree.ts'
 import type { WorkTaskView } from '../shared/types.ts'
 
 function formatCommandError(error: unknown): DshCommandResultLike {
@@ -147,7 +148,7 @@ export async function handleHubCommand(
     const lines: string[] = [
       `## Workspace Hub · 需求「${req.title}」(${req.id})`,
       `- 所属面板：${panel.name}｜阶段：${req.status}${req.priority !== undefined ? `｜优先级：${req.priority}` : ''}`,
-      `- 会话角色：${record.role}${record.taskId !== undefined ? `｜绑定任务：${record.taskId}` : ''}`,
+      `- 会话角色：${normalizeManagedSessionRole(record)}${record.taskId !== undefined ? `｜绑定任务：${record.taskId}` : ''}`,
       `- 公共产物目录：${req.dirPath}`,
     ]
 

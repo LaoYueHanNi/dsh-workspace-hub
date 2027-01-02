@@ -12,6 +12,7 @@ import type {
   RequirementTaskSummary,
   WorkTask,
 } from '../shared/types.ts'
+import { normalizeManagedSessionRole } from '../shared/session-tree.ts'
 import { suggestNextStatus } from '../shared/workflow.ts'
 
 export const SESSION_MAINLINE_CONTEXT_NAME = 'workspace-hub/session-mainline'
@@ -212,7 +213,50 @@ export function buildProjectFocusPromptText(
 }
 
 /**
- * Role 4: Lightweight header for requirement derived sub-sessions.
+ * Role 4: Scoped task execution contract for requirement task sessions
+ * (bound to a WorkTask without a single-project focus).
+ */
+export function buildTaskSessionPromptText(
+  panel: ProductPanel,
+  requirement: Requirement,
+  taskId?: string,
+  task?: WorkTask,
+): string {
+  const projectList = requirement.projects.length === 0
+    ? '当前需求没有关联项目，相关产物直接写入需求目录。'
+    : `需求关联项目：${requirement.projects
+      .map(project =>
+        project.worktree !== undefined
+          ? `${project.nameSnapshot}（${project.mountedPath}，Worktree 分支：${project.worktree.branch}）`
+          : `${project.nameSnapshot}（${project.mountedPath}）`,
+      )
+      .join('、')}。`
+
+  const lines = [
+    '[Workspace Hub · 任务执行会话]',
+    `当前会话是面板「${panel.name}」需求「${requirement.title}」（ID：${requirement.id}，阶段：${requirement.status}）的任务执行会话，只负责完成当前分配的任务。`,
+    `需求目录：${requirement.dirPath}（共享文档和需求 AGENTS.md 所在）。${projectList}`,
+  ]
+
+  if (taskId !== undefined) {
+    lines.push(...formatTaskContractLines(taskId, task))
+  } else {
+    lines.push('当前未绑定具体任务，开始动手前可先调用 `task_ready` 查看任务，用 `task_claim` 认领，完成后用 `task_handoff` 提交完成说明。')
+  }
+
+  lines.push(
+    '职责边界：聚焦执行并验证当前任务；不要调用 `task_dispatch` 派发其他任务，不要调用 `requirement_update` 推进需求阶段，也不要越界处理其他无关任务。',
+  )
+  if (requirement.projects.length > 0) {
+    lines.push('若改动代码，先读对应项目的 `AGENTS.md`，完成后汇报改动范围、验证结果和产出文件。')
+  } else {
+    lines.push('完成后汇报核心结论、验证方式和产出文件。')
+  }
+  return lines.join('\n')
+}
+
+/**
+ * Role 5: Lightweight header for requirement derived sub-sessions.
  */
 export function buildDerivedSessionPromptText(
   panel: ProductPanel,
@@ -242,8 +286,9 @@ export function buildDerivedSessionPromptText(
 }
 
 /**
- * Resolve the dynamic mainline/role framing for all 4 Workspace Hub session roles:
- * `panel-discussion`, `requirement/coordinator`, `requirement/project-focus`, and `requirement/derived`.
+ * Resolve the dynamic mainline/role framing for all 5 Workspace Hub session roles:
+ * `panel-discussion`, `requirement/coordinator`, `requirement/project-focus`,
+ * `requirement/task`, and `requirement/derived`.
  */
 export function resolveSessionMainlineContext(
   deps: PromptHookDeps,
@@ -270,7 +315,9 @@ export function resolveSessionMainlineContext(
   const requirement = snapshot.requirements.find(r => r.id === record.requirementId)
   if (requirement === undefined) return ''
 
-  if (record.role === 'coordinator') {
+  const effectiveRole = normalizeManagedSessionRole(record)
+
+  if (effectiveRole === 'coordinator') {
     const taskSummary = deps.taskStore.getCachedSummary(requirement.id)
     return buildRequirementCoordinatorPromptText(panel, requirement, taskSummary)
   }
@@ -282,11 +329,15 @@ export function resolveSessionMainlineContext(
     ? undefined
     : deps.taskStore.getCachedTasks(requirement.id)?.find(t => t.id === record.taskId)
 
-  if (record.role === 'project-focus') {
+  if (effectiveRole === 'project-focus') {
     return buildProjectFocusPromptText(panel, requirement, project, record.taskId, task)
   }
 
-  if (record.role === 'derived') {
+  if (effectiveRole === 'task') {
+    return buildTaskSessionPromptText(panel, requirement, record.taskId, task)
+  }
+
+  if (effectiveRole === 'derived') {
     return buildDerivedSessionPromptText(panel, requirement, project, record.taskId, task)
   }
 
@@ -315,7 +366,7 @@ export function resolveNamingRuleContext(
     return buildNamingRulePromptText(panel, 'panel-discussion')
   }
 
-  if (record.scope === 'requirement' && record.role === 'coordinator') {
+  if (record.scope === 'requirement' && normalizeManagedSessionRole(record) === 'coordinator') {
     return buildNamingRulePromptText(panel, 'coordinator')
   }
 
@@ -374,7 +425,7 @@ function disposeHandle(handle: unknown): void {
 }
 
 /**
- * Register Workspace Hub's 4-role dynamic context and naming-rule providers
+ * Register Workspace Hub's 5-role dynamic context and naming-rule providers
  * via optional `ctx.inject(['systemPrompt'], ...)` with `interpolate: false`.
  */
 export function registerPromptHooks(

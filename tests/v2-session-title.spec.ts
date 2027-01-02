@@ -173,6 +173,7 @@ describe('V2 session title ownership, blank draft reuse & autoPrompt isolation',
     })
     expect(taskSession.sessionId).not.toBe(strayReqDraft.sessionId)
     expect(taskSession.sessionId).not.toBe(coord.sessionId)
+    expect(taskSession.record.role).toBe('task')
     expect(taskSession.record.taskId).toBe('T-1')
 
     // Re-opening the same task without autoPrompt reuses the exact task-bound blank draft.
@@ -235,6 +236,9 @@ describe('V2 session title ownership, blank draft reuse & autoPrompt isolation',
     })
 
     expect(res.dispatched).toHaveLength(3)
+    expect(res.dispatched.find(d => d.taskId === 'T-1')?.record.role).toBe('task')
+    expect(res.dispatched.find(d => d.taskId === 'T-2')?.record.role).toBe('task')
+    expect(res.dispatched.find(d => d.taskId === 'T-3')?.record.role).toBe('project-focus')
     const forbiddenIds = new Set([
       strayDraft.sessionId,
       coordDraft.sessionId,

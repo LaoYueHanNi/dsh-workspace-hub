@@ -1,5 +1,10 @@
 import { useMemo, useState } from 'react'
-import { buildSessionTree, type SessionTreeNode } from '../../../shared/session-tree.ts'
+import {
+  buildSessionTree,
+  normalizeManagedSessionRole,
+  partitionRequirementSessionRoots,
+  type SessionTreeNode,
+} from '../../../shared/session-tree.ts'
 import type {
   ManagedSessionRecord,
   Requirement,
@@ -53,8 +58,7 @@ export function SessionSection({
       runtimeMap: snapshot.sessionRuntime,
       includeBlank: false,
     })
-    const coords = roots.filter(node => node.record.role === 'coordinator')
-    const others = roots.filter(node => node.record.role !== 'coordinator')
+    const { coordinators: coords, others } = partitionRequirementSessionRoots(roots)
     return { coordinators: coords, subTree: others }
   }, [snapshot, requirement.id])
 
@@ -111,7 +115,7 @@ export function SessionSection({
       t,
     })
     const archived = node.runtime?.archived === true
-    const roleKey = `session.role.${rec.role}` as LocaleKey
+    const roleKey = `session.role.${normalizeManagedSessionRole(rec)}` as LocaleKey
     const liveKey = `session.live.${liveStatus}` as LocaleKey
 
     return (

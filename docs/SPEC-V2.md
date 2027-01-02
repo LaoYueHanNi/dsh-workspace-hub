@@ -228,7 +228,7 @@ export interface WorkTaskView extends WorkTask {
 }
 
 export type ManagedSessionScope = 'panel-discussion' | 'requirement'
-export type ManagedSessionRole = 'discussion' | 'coordinator' | 'project-focus' | 'derived'
+export type ManagedSessionRole = 'discussion' | 'coordinator' | 'project-focus' | 'task' | 'derived'
 export type ManagedSessionSource =
   | 'hub-ui'
   | 'task-dispatch'
@@ -342,9 +342,9 @@ $DSH_HOME/workspace-hub/
 
 ---
 
-## 5. 多 Agent 编排闭环：4 角色 Prompt + 9 个原子工具 + 统一任务派发
+## 5. 多 Agent 编排闭环：5 角色 Prompt + 9 个原子工具 + 统一任务派发
 
-### 5.1 四角色动态上下文注入（`src/host/prompt-hook.ts`）
+### 5.1 五角色动态上下文注入（`src/host/prompt-hook.ts`）
 
 通过 `ctx.systemPrompt.context(...)` 注册两组提供者（`interpolate: false`，利用 `RuntimeContextProjection` 去重保护 KV Cache）：
 
@@ -353,6 +353,7 @@ $DSH_HOME/workspace-hub/
 | `panel-discussion` | 讨论会话指引 +（非空时）面板 `namingRule` | 收敛目标、范围与验收标准；用 `panel_overview` 查重 → `requirement_create` 建需求 → 可选 `task_upsert` 产出初始任务；不直接改业务代码 |
 | `requirement / coordinator` | 需求统筹指引 + 当前任务紧凑摘要与建议阶段提示 + 面板 `namingRule` | 维护任务和依赖，用 `task_dispatch` 派发任务（`session_create`/`session_send` 仅用于临时协作），推进需求阶段 |
 | `requirement / project-focus` | 项目会话指引（需求目录、唯一附属项目、若绑定 `taskId` 则附带任务目标/验收标准/`writeScopes`） | 只改绑定项目；动手前先调用 `task_claim`，完成后调用 `task_handoff` 写回完成说明 |
+| `requirement / task` | 任务执行指引（需求目录、关联项目概览、绑定任务的目标/验收标准/`writeScopes`） | 聚焦执行并验证当前任务；不调用 `task_dispatch` 派发其他任务、不调用 `requirement_update` 推进需求阶段；完成后调用 `task_handoff` 写回说明 |
 | `requirement / derived` | 需求子会话指引（所属需求、需求目录、可选绑定任务详情） | 聚焦子目标；动手前先调用 `task_claim`，完成后调用 `task_handoff` 写回结果 |
 
 ### 5.2 九个高内聚 Agent 工具（`src/host/agent-tools.ts`）
@@ -366,7 +367,7 @@ $DSH_HOME/workspace-hub/
 5. **`task_upsert`**（写入）：批量创建或更新任务（更新已有任务必填 `expectedRevision`），支持 `blockedReason: null` 解除卡住，返回本次改动任务及新解锁的可开始任务。
 6. **`task_ready`**（只读）：查询可开始、进行中、卡住/等依赖的任务和改动范围重叠提示；支持 `includeAll: true` 返回全量任务。
 7. **`task_dispatch`**（写入）：统筹会话专用派发工具，为就绪任务开新会话、认领并发送任务说明，返回 `{ dispatched, failed, warnings }`。
-8. **`task_claim`**（写入）：项目会话与子会话专用认领工具，把就绪任务设为 `in_progress` 并记录负责会话。
+8. **`task_claim`**（写入）：任务会话、项目会话与子会话专用认领工具，把就绪任务设为 `in_progress` 并记录负责会话。
 9. **`task_handoff`**（写入）：将任务标记为 `done`（清空 `blockedReason`）或 `blocked`（保持 `in_progress` 并写入 `blockedReason`），非负责会话调用时必填 `expectedRevision`，并返回新解锁的可开始任务。
 
 ### 5.3 半自动任务派发（Single Dispatch & Batch Fan-Out）

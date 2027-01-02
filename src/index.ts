@@ -28,6 +28,7 @@ export {
   buildPanelDiscussionMainlinePromptText,
   buildRequirementCoordinatorPromptText,
   buildProjectFocusPromptText,
+  buildTaskSessionPromptText,
   buildDerivedSessionPromptText,
   resolveSessionMainlineContext,
   resolveNamingRuleContext,

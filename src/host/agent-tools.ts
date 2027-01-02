@@ -5,7 +5,12 @@ import type {
   HubRuntimeServices,
 } from './contracts.ts'
 import { createHubError, HubDomainError, isHubDomainError } from './errors.ts'
-import { buildSessionTree, isVisibleSession, type SessionTreeNode } from '../shared/session-tree.ts'
+import {
+  buildSessionTree,
+  isVisibleSession,
+  normalizeManagedSessionRole,
+  type SessionTreeNode,
+} from '../shared/session-tree.ts'
 import { INITIAL_REQUIREMENT_STATUSES } from '../shared/workflow.ts'
 import type {
   CreateWorkTaskInput,
@@ -108,7 +113,7 @@ async function runToolAction<T>(fn: () => Promise<T>): Promise<T> {
 function serializeSessionTree(nodes: readonly SessionTreeNode[]): Array<Record<string, unknown>> {
   return nodes.map(node => ({
     sessionId: node.record.sessionId,
-    role: node.record.role,
+    role: normalizeManagedSessionRole(node.record),
     source: node.record.source,
     ...(node.record.projectId !== undefined ? { projectId: node.record.projectId } : {}),
     ...(node.record.taskId !== undefined ? { taskId: node.record.taskId } : {}),
@@ -1058,6 +1063,7 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
             taskId: item.taskId,
             sessionId: item.sessionId,
             workspaceId: item.workspaceId,
+            role: normalizeManagedSessionRole(item.record),
             prompted: item.prompted,
           })),
           failed: result.failed.map(item => ({
@@ -1076,7 +1082,7 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
     name: 'task_claim',
     host: 'independent',
     description:
-      'Claim a ready task for the calling session, setting its status to `in_progress` and recording this session as `ownerSessionId`. Call this before starting work in a project-focus or derived session. Infers requirementId and taskId from the calling session when omitted.',
+      'Claim a ready task for the calling session, setting its status to `in_progress` and recording this session as `ownerSessionId`. Call this before starting work in a task, project-focus, or derived session. Infers requirementId and taskId from the calling session when omitted.',
     parameters: {
       type: 'object',
       properties: {
