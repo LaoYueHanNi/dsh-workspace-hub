@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type {
   HubRpcPayloadMap,
   HubRpcResultMap,
@@ -6,7 +7,9 @@ import type {
   RequirementTaskSummary,
   TaskDispatchFailure,
   TaskDispatchItemResult,
+  TaskHandoffParentNotification,
   WorkTask,
+  WorkTaskDispatchMeta,
   WorkTaskHandoff,
   WorkTaskStatus,
   WorkTaskView,
@@ -34,6 +37,7 @@ export interface TaskServiceDeps {
   dsh: DshAdapterLike
   requirementService: RequirementServiceLike
   eventBus: HubEventBusLike
+  onWarning?: (message: string) => void
 }
 
 function allocateNextTaskId(existingIds: ReadonlySet<string>): string {
@@ -86,7 +90,119 @@ function cloneTask(task: WorkTask): WorkTask {
           },
         }
       : {}),
+    ...(task.dispatch !== undefined ? { dispatch: { ...task.dispatch } } : {}),
   }
+}
+
+function isTaskStuck(task: Pick<WorkTask, 'status' | 'blockedReason'>): boolean {
+  return task.status !== 'done'
+    && task.status !== 'canceled'
+    && task.blockedReason !== undefined
+    && task.blockedReason.trim() !== ''
+}
+
+function isBatchTaskInFlight(task: WorkTask): boolean {
+  return task.status === 'pending' || (task.status === 'in_progress' && !isTaskStuck(task))
+}
+
+function isBatchTaskReportable(task: WorkTask): boolean {
+  return task.status === 'done' || (task.status === 'in_progress' && isTaskStuck(task))
+}
+
+type WaveCallbackPlan =
+  | { kind: 'none' }
+  | { kind: 'deferred'; sessionId: string }
+  | { kind: 'skipped'; sessionId: string; reason: string }
+  | {
+      kind: 'send'
+      sessionId: string
+      triggerReasonLabel: string
+      reportedTasks: WorkTask[]
+      inFlightTasks: WorkTask[]
+      newlyReadyTasks: WorkTaskView[]
+    }
+
+function buildWaveCallbackMessage(
+  req: Requirement,
+  triggerReasonLabel: string,
+  reportedTasks: readonly WorkTask[],
+  inFlightTasks: readonly WorkTask[],
+  newlyReadyTasks: readonly WorkTaskView[],
+  summary: RequirementTaskSummary,
+): string {
+  const projectNameById = new Map(req.projects.map(p => [p.projectId, p.nameSnapshot]))
+  const progressParts = [
+    `共 ${summary.total} 个`,
+    `可开始 ${summary.ready}`,
+    `进行中 ${summary.inProgress}`,
+    ...(summary.blocked > 0 ? [`卡住 ${summary.blocked}`] : []),
+    `已完成 ${summary.done}`,
+    ...(summary.canceled > 0 ? [`已取消 ${summary.canceled}`] : []),
+  ]
+
+  const lines: string[] = [
+    '[Workspace Hub · 派发任务进度回报]',
+    `- 所属需求：${req.title}（${req.id}）`,
+    `- 触发原因：${triggerReasonLabel}`,
+    `- 需求任务总进度：${progressParts.join('｜')}`,
+    '',
+    `### 本次回报任务（${reportedTasks.length} 项）`,
+  ]
+
+  for (const task of reportedTasks) {
+    const stuck = isTaskStuck(task)
+    const statusLabel = stuck ? '卡住（blocked）' : '已完成（done）'
+    const projName = task.projectId !== undefined ? projectNameById.get(task.projectId) : undefined
+    const projTag = projName !== undefined ? ` · ${projName}` : ''
+    lines.push(`- **${task.id}** ${task.title}${projTag} — ${statusLabel}`)
+
+    const blockedReason = task.blockedReason?.trim()
+    const handoffSummary = task.handoff?.summary.trim()
+    if (stuck && blockedReason !== undefined && blockedReason !== '') {
+      lines.push(`  - 卡住原因：${blockedReason}`)
+      if (handoffSummary !== undefined && handoffSummary !== '' && handoffSummary !== blockedReason) {
+        lines.push(`  - 说明：${handoffSummary}`)
+      }
+    } else if (handoffSummary !== undefined && handoffSummary !== '') {
+      lines.push(`  - 说明：${handoffSummary}`)
+    }
+
+    const verification = task.handoff?.verification?.trim()
+    if (verification !== undefined && verification !== '') {
+      lines.push(`  - 验证：${verification}`)
+    }
+
+    const artifacts = task.handoff?.artifacts
+    if (artifacts !== undefined && artifacts.length > 0) {
+      lines.push(`  - 产出：${artifacts.map(item => `\`${item}\``).join('、')}`)
+    }
+  }
+
+  if (inFlightTasks.length > 0) {
+    lines.push('', `### 同批仍在进行的任务（${inFlightTasks.length} 项）`)
+    for (const task of inFlightTasks) {
+      const projName = task.projectId !== undefined ? projectNameById.get(task.projectId) : undefined
+      const projTag = projName !== undefined ? ` · ${projName}` : ''
+      lines.push(`- **${task.id}** ${task.title}${projTag}（${task.status}）`)
+    }
+  }
+
+  if (newlyReadyTasks.length > 0) {
+    lines.push('', `### 新解锁的可开始任务（${newlyReadyTasks.length} 项）`)
+    for (const task of newlyReadyTasks) {
+      const projName = task.projectId !== undefined ? projectNameById.get(task.projectId) : undefined
+      const projTag = projName !== undefined ? ` · ${projName}` : ''
+      lines.push(`- **${task.id}** ${task.title}${projTag}`)
+    }
+  }
+
+  lines.push(
+    '',
+    '### 下一步指引',
+    '请先审视上述产出与验收结果：若下游任务明确且无待定分歧，可按需细化说明后调用 `task_dispatch` 继续派发；若遇到卡住、方案分歧、需用户决策或全部任务已完成，请停下向用户汇报进展（全部任务已完成时可建议推进需求阶段到 `in_review`）。',
+  )
+
+  return lines.join('\n')
 }
 
 function buildTaskDispatchPrompt(
@@ -291,6 +407,12 @@ export class TaskService implements TaskServiceLike {
             nextBlockedReason = undefined
           }
 
+          const reopenedFromTerminal = (existing.status === 'done' || existing.status === 'canceled')
+            && nextStatus === 'pending'
+          const nextDispatch: WorkTaskDispatchMeta | undefined = reopenedFromTerminal
+            ? undefined
+            : (existing.dispatch !== undefined ? { ...existing.dispatch } : undefined)
+
           const updated: WorkTask = {
             id: existing.id,
             requirementId: existing.requirementId,
@@ -313,6 +435,7 @@ export class TaskService implements TaskServiceLike {
             sessionIds: existing.sessionIds,
             ...(nextBlockedReason !== undefined ? { blockedReason: nextBlockedReason } : {}),
             ...(existing.handoff !== undefined ? { handoff: existing.handoff } : {}),
+            ...(nextDispatch !== undefined ? { dispatch: nextDispatch } : {}),
             createdAt: existing.createdAt,
             updatedAt: now,
           }
@@ -559,22 +682,119 @@ export class TaskService implements TaskServiceLike {
 
       tasks[idx] = updatedTask
 
-      const afterViews = computeTaskViews(tasks)
-      const updatedView = afterViews.find(v => v.id === input.taskId)!
-      const newlyReadyTasks = afterViews.filter(
+      const preliminaryViews = computeTaskViews(tasks)
+      const newlyReadyTasks = preliminaryViews.filter(
         v => v.id !== input.taskId && v.ready && !wasReadyIds.has(v.id),
       )
 
-      return { updatedView, newlyReadyTasks, afterViews }
+      let callbackPlan: WaveCallbackPlan = { kind: 'none' }
+      const dispatchMeta = updatedTask.dispatch
+      if (dispatchMeta !== undefined) {
+        const bySessionId = dispatchMeta.bySessionId
+        if (callerSid !== undefined && callerSid !== '' && callerSid === bySessionId) {
+          callbackPlan = { kind: 'skipped', sessionId: bySessionId, reason: 'self-handoff' }
+        } else {
+          const batchTasks = tasks.filter(
+            t => t.dispatch?.batchId === dispatchMeta.batchId && t.dispatch?.bySessionId === bySessionId,
+          )
+          const unreportedTasks = batchTasks.filter(
+            t => isBatchTaskReportable(t) && t.dispatch?.reportedRevision !== t.revision,
+          )
+          const inFlightTasks = batchTasks.filter(isBatchTaskInFlight)
+
+          const isBlockedTrigger = input.status === 'blocked'
+          const isUnlockedTrigger = newlyReadyTasks.length > 0
+          const isBatchDrained = inFlightTasks.length === 0
+
+          if (!isBlockedTrigger && !isUnlockedTrigger && !isBatchDrained) {
+            callbackPlan = { kind: 'deferred', sessionId: bySessionId }
+          } else if (!this.deps.dsh.isPromptDispatchAvailable()) {
+            callbackPlan = { kind: 'skipped', sessionId: bySessionId, reason: 'prompt-dispatch-unavailable' }
+          } else if (this.deps.registry.getSnapshot().sessions[bySessionId] === undefined) {
+            callbackPlan = { kind: 'skipped', sessionId: bySessionId, reason: 'parent-session-not-found' }
+          } else if (this.deps.dsh.workspaceRegistry?.archivedSessionIds?.includes(bySessionId) === true) {
+            callbackPlan = { kind: 'skipped', sessionId: bySessionId, reason: 'parent-session-archived' }
+          } else {
+            for (const item of unreportedTasks) {
+              if (item.dispatch !== undefined) {
+                item.dispatch = {
+                  ...item.dispatch,
+                  reportedRevision: item.revision,
+                }
+              }
+            }
+
+            const reasons: string[] = []
+            if (isBlockedTrigger) {
+              reasons.push('有任务卡住')
+            }
+            if (isUnlockedTrigger) {
+              reasons.push('已解锁新下游任务')
+            }
+            if (isBatchDrained && !isBlockedTrigger) {
+              reasons.push(batchTasks.some(isTaskStuck) ? '同批已无进行中任务（仍有任务卡住）' : '批次全部完成')
+            }
+
+            callbackPlan = {
+              kind: 'send',
+              sessionId: bySessionId,
+              triggerReasonLabel: reasons.join(' / '),
+              reportedTasks: unreportedTasks.map(cloneTask),
+              inFlightTasks: inFlightTasks.map(cloneTask),
+              newlyReadyTasks,
+            }
+          }
+        }
+      }
+
+      const afterViews = computeTaskViews(tasks)
+      const updatedView = afterViews.find(v => v.id === input.taskId)!
+      const finalNewlyReadyTasks = afterViews.filter(
+        v => v.id !== input.taskId && v.ready && !wasReadyIds.has(v.id),
+      )
+
+      return { updatedView, newlyReadyTasks: finalNewlyReadyTasks, afterViews, callbackPlan }
     })
 
     const summary = computeTaskSummary(result.afterViews)
     this.publishTasksChanged(req.id, result.afterViews, summary)
 
+    let parentNotification: TaskHandoffParentNotification | undefined
+    const plan = result.callbackPlan
+    if (plan.kind === 'deferred') {
+      parentNotification = { sessionId: plan.sessionId, status: 'deferred' }
+    } else if (plan.kind === 'skipped') {
+      parentNotification = { sessionId: plan.sessionId, status: 'skipped', reason: plan.reason }
+    } else if (plan.kind === 'send') {
+      const text = buildWaveCallbackMessage(
+        req,
+        plan.triggerReasonLabel,
+        plan.reportedTasks,
+        plan.inFlightTasks,
+        plan.newlyReadyTasks,
+        summary,
+      )
+      try {
+        await this.deps.dsh.promptSession({
+          sessionId: plan.sessionId,
+          text,
+          mode: 'queue',
+        })
+        parentNotification = { sessionId: plan.sessionId, status: 'sent' }
+      } catch (error: unknown) {
+        const reason = error instanceof Error ? error.message : String(error)
+        this.deps.onWarning?.(
+          `Failed to deliver dispatch wave callback to parent session "${plan.sessionId}" for requirement "${req.id}": ${reason}`,
+        )
+        parentNotification = { sessionId: plan.sessionId, status: 'failed', reason }
+      }
+    }
+
     return {
       task: result.updatedView,
       newlyReadyTasks: result.newlyReadyTasks,
       summary,
+      ...(parentNotification !== undefined ? { parentNotification } : {}),
     }
   }
 
@@ -589,6 +809,7 @@ export class TaskService implements TaskServiceLike {
     expectedRevision?: number
     reassign?: boolean
     publishEvent?: boolean
+    dispatch?: { batchId: string; bySessionId: string; dispatchedAt?: number } | null
   }): Promise<{ task: WorkTaskView; summary: RequirementTaskSummary }> {
     const req = this.requireRequirement(input.requirementId)
     const sessionId = input.sessionId.trim()
@@ -636,8 +857,18 @@ export class TaskService implements TaskServiceLike {
           const nextSessionIds = existing.sessionIds.includes(sessionId)
             ? existing.sessionIds
             : [...existing.sessionIds, sessionId]
-          if (nextSessionIds !== existing.sessionIds) {
-            tasks[idx] = { ...existing, sessionIds: nextSessionIds, updatedAt: now }
+          if (nextSessionIds !== existing.sessionIds || input.dispatch !== undefined) {
+            const nextTask: WorkTask = { ...existing, sessionIds: nextSessionIds, updatedAt: now }
+            if (input.dispatch === null) {
+              delete nextTask.dispatch
+            } else if (input.dispatch !== undefined) {
+              nextTask.dispatch = {
+                batchId: input.dispatch.batchId,
+                bySessionId: input.dispatch.bySessionId,
+                dispatchedAt: input.dispatch.dispatchedAt ?? now,
+              }
+            }
+            tasks[idx] = nextTask
           }
           const afterViews = computeTaskViews(tasks)
           return { taskView: afterViews.find(v => v.id === existing.id)!, afterViews }
@@ -681,6 +912,15 @@ export class TaskService implements TaskServiceLike {
         updatedAt: now,
       }
       delete nextTask.blockedReason
+      if (input.dispatch === null) {
+        delete nextTask.dispatch
+      } else if (input.dispatch !== undefined) {
+        nextTask.dispatch = {
+          batchId: input.dispatch.batchId,
+          bySessionId: input.dispatch.bySessionId,
+          dispatchedAt: input.dispatch.dispatchedAt ?? now,
+        }
+      }
       tasks[idx] = nextTask
 
       const afterViews = computeTaskViews(tasks)
@@ -710,8 +950,18 @@ export class TaskService implements TaskServiceLike {
     return { task: result.taskView, summary }
   }
 
-  async dispatchTasks(input: HubRpcPayloadMap['task.dispatch']): Promise<HubRpcResultMap['task.dispatch']> {
+  async dispatchTasks(
+    input: HubRpcPayloadMap['task.dispatch'],
+    options?: { callerSessionId?: string },
+  ): Promise<HubRpcResultMap['task.dispatch']> {
     const req = this.requireRequirement(input.requirementId)
+    const rawCallerSessionId = options?.callerSessionId?.trim()
+    const effectiveCallerSessionId = rawCallerSessionId !== undefined && rawCallerSessionId !== ''
+      ? rawCallerSessionId
+      : undefined
+    const batchId = effectiveCallerSessionId !== undefined && input.autoPrompt
+      ? `batch_${randomUUID().slice(0, 8)}`
+      : undefined
     const uniqueTaskIds = [...new Set(input.taskIds.map(id => id.trim()).filter(Boolean))]
     if (uniqueTaskIds.length === 0) {
       throw new HubDomainError('bad-request', 400, 'taskIds must not be empty', { field: 'taskIds' })
@@ -833,10 +1083,15 @@ export class TaskService implements TaskServiceLike {
           )
 
           let record = created.record
-          if (record.source !== 'task-dispatch') {
+          const shouldRecordDispatcher = effectiveCallerSessionId !== undefined && input.autoPrompt
+          if (
+            record.source !== 'task-dispatch'
+            || (shouldRecordDispatcher && record.dispatchedBySessionId !== effectiveCallerSessionId)
+          ) {
             const updatedRecord = await this.deps.registry.updateSession(created.sessionId, {
               source: 'task-dispatch',
               taskId: task.id,
+              ...(shouldRecordDispatcher ? { dispatchedBySessionId: effectiveCallerSessionId } : {}),
             })
             if (updatedRecord !== undefined) {
               record = updatedRecord
@@ -859,12 +1114,16 @@ export class TaskService implements TaskServiceLike {
           // CAS claim with expectedRevision from pre-flight read before sending prompt.
           const prevStatus = task.status
           const prevOwner = task.ownerSessionId
+          const prevDispatch = task.dispatch !== undefined ? { ...task.dispatch } : undefined
           await this.claimTask({
             requirementId: req.id,
             taskId: task.id,
             sessionId: created.sessionId,
             expectedRevision: task.revision,
             ...(input.reassign === true ? { reassign: true } : {}),
+            dispatch: batchId !== undefined && effectiveCallerSessionId !== undefined
+              ? { batchId, bySessionId: effectiveCallerSessionId }
+              : null,
             publishEvent: false,
           })
           mutatedTasks = true
@@ -877,7 +1136,7 @@ export class TaskService implements TaskServiceLike {
               mode: 'queue',
             })
           } catch (promptError: unknown) {
-            // Keep session linked to the task, but revert task status back to its pre-dispatch state.
+            // Keep session linked to the task, but revert task status and dispatch metadata back to pre-dispatch state.
             await this.deps.taskStore.mutateTasks(req, (tasks, now) => {
               const target = tasks.find(t => t.id === task.id)
               if (target === undefined) return
@@ -886,6 +1145,11 @@ export class TaskService implements TaskServiceLike {
                 target.ownerSessionId = prevOwner
               } else {
                 delete target.ownerSessionId
+              }
+              if (prevDispatch !== undefined) {
+                target.dispatch = { ...prevDispatch }
+              } else {
+                delete target.dispatch
               }
               target.revision += 1
               target.updatedAt = now

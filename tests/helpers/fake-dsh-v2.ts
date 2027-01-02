@@ -683,6 +683,7 @@ export function createInMemoryRegistryStore(storeDir = '/memory/workspace-hub'):
         ...(nextProjectId !== undefined ? { projectId: nextProjectId } : {}),
         ...(nextTaskId !== undefined ? { taskId: nextTaskId } : {}),
         ...(input.parentSessionId !== undefined ? { parentSessionId: input.parentSessionId } : {}),
+        ...(input.dispatchedBySessionId !== undefined ? { dispatchedBySessionId: input.dispatchedBySessionId } : {}),
         source: input.source,
         ...(input.workspaceId !== undefined ? { workspaceId: input.workspaceId } : {}),
         boundAt: input.boundAt ?? existing?.boundAt ?? nextTime(),
@@ -702,6 +703,9 @@ export function createInMemoryRegistryStore(storeDir = '/memory/workspace-hub'):
       const nextParentId = patch.parentSessionId === null
         ? undefined
         : (patch.parentSessionId !== undefined ? patch.parentSessionId : existing.parentSessionId)
+      const nextDispatchedById = patch.dispatchedBySessionId === null
+        ? undefined
+        : (patch.dispatchedBySessionId !== undefined ? patch.dispatchedBySessionId : existing.dispatchedBySessionId)
       const nextWorkspaceId = patch.workspaceId === null
         ? undefined
         : (patch.workspaceId !== undefined ? patch.workspaceId : existing.workspaceId)
@@ -715,6 +719,7 @@ export function createInMemoryRegistryStore(storeDir = '/memory/workspace-hub'):
         ...(nextProjectId !== undefined ? { projectId: nextProjectId } : {}),
         ...(nextTaskId !== undefined ? { taskId: nextTaskId } : {}),
         ...(nextParentId !== undefined ? { parentSessionId: nextParentId } : {}),
+        ...(nextDispatchedById !== undefined ? { dispatchedBySessionId: nextDispatchedById } : {}),
         source: patch.source ?? existing.source,
         ...(nextWorkspaceId !== undefined ? { workspaceId: nextWorkspaceId } : {}),
         boundAt: existing.boundAt,
@@ -766,9 +771,37 @@ export interface InMemoryTaskStoreWithSpies extends TaskStoreLike {
 
 export function createInMemoryTaskStore(): InMemoryTaskStoreWithSpies {
   const tasksByReq = new Map<string, WorkTask[]>()
+  const queues = new Map<string, Promise<void>>()
   const syncedManifests = new Map<string, Requirement>()
   const evictedRequirementIds: string[] = []
   let clock = 1_700_100_000_000
+
+  const enqueue = <T>(requirementId: string, op: () => Promise<T>): Promise<T> => {
+    let outcome!: T
+    let caughtError: unknown
+    let failed = false
+
+    const prev = queues.get(requirementId) ?? Promise.resolve()
+    const next = prev.then(async () => {
+      try {
+        outcome = await op()
+      } catch (err: unknown) {
+        failed = true
+        caughtError = err
+      }
+    })
+
+    const tail = next.catch(() => {})
+    queues.set(requirementId, tail)
+
+    return next.then(() => {
+      if (queues.get(requirementId) === tail) {
+        queues.delete(requirementId)
+      }
+      if (failed) throw caughtError
+      return outcome
+    })
+  }
 
   const emptySummary = (): RequirementTaskSummary => ({
     total: 0,
@@ -807,11 +840,13 @@ export function createInMemoryTaskStore(): InMemoryTaskStoreWithSpies {
       return out
     },
     async mutateTasks(req, fn) {
-      const current = structuredClone(tasksByReq.get(req.id) ?? [])
-      clock += 10
-      const result = await fn(current, clock)
-      tasksByReq.set(req.id, structuredClone(current))
-      return { result, tasks: structuredClone(current) }
+      return enqueue(req.id, async () => {
+        const current = structuredClone(tasksByReq.get(req.id) ?? [])
+        clock += 10
+        const result = await fn(current, clock)
+        tasksByReq.set(req.id, structuredClone(current))
+        return { result, tasks: structuredClone(current) }
+      })
     },
     evictCache(requirementId) {
       tasksByReq.delete(requirementId)

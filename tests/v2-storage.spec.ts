@@ -415,6 +415,25 @@ describe('V2 Storage Engine & ArtifactsService', () => {
         source: 'manual-bind',
       })
       expect(guarded.role).toBe('task')
+
+      // dispatchedBySessionId persists independently without setting parentSessionId.
+      const dispatchedSess = await store.bindSession({
+        sessionId: 's_dispatched_task',
+        scope: 'requirement',
+        panelId: 'p1',
+        requirementId: 'req_1',
+        role: 'task',
+        taskId: 'T-10',
+        dispatchedBySessionId: 's_coord_plain',
+        source: 'task-dispatch',
+      })
+      expect(dispatchedSess.dispatchedBySessionId).toBe('s_coord_plain')
+      expect(dispatchedSess.parentSessionId).toBeUndefined()
+
+      const reloadedStore = new RegistryStore(storeDir)
+      const reloadedSnap = await reloadedStore.load()
+      expect(reloadedSnap.sessions.s_dispatched_task?.dispatchedBySessionId).toBe('s_coord_plain')
+      expect(reloadedSnap.sessions.s_dispatched_task?.parentSessionId).toBeUndefined()
     })
   })
 
@@ -589,6 +608,49 @@ describe('V2 Storage Engine & ArtifactsService', () => {
         status: 'pending',
         blockedReason: '(migrated)',
       })
+    })
+
+    it('persists and reloads WorkTask.dispatch metadata cleanly in tasks.jsonl while stripping malformed dispatch objects', async () => {
+      const reqDir = join(tempRoot, 'req-dispatch-meta')
+      await mkdir(reqDir, { recursive: true })
+      const req = makeReq('req-dispatch', reqDir)
+      const taskStore = new TaskStore()
+
+      await taskStore.mutateTasks(req, (draft) => {
+        draft.push({
+          ...makeTask(req.id, 'T-1', 'in_progress'),
+          revision: 3,
+          ownerSessionId: 's_worker_1',
+          dispatch: {
+            batchId: 'batch_abcd1234',
+            bySessionId: 's_coord_1',
+            dispatchedAt: 1700001000,
+            reportedRevision: 3,
+          },
+        })
+      })
+
+      // Evict in-memory cache and reload from tasks.jsonl on disk.
+      taskStore.evictCache(req.id)
+      const reloaded = await taskStore.listTasks(req)
+      expect(reloaded).toHaveLength(1)
+      expect(reloaded[0]?.dispatch).toEqual({
+        batchId: 'batch_abcd1234',
+        bySessionId: 's_coord_1',
+        dispatchedAt: 1700001000,
+        reportedRevision: 3,
+      })
+
+      // Malformed dispatch payloads on disk are sanitized away instead of corrupting the task record.
+      const tasksPath = join(reqDir, '.workspace-hub', 'tasks.jsonl')
+      const corruptDispatchTask = {
+        ...makeTask(req.id, 'T-2', 'pending'),
+        dispatch: { batchId: '', bySessionId: 123 },
+      }
+      await writeFile(tasksPath, `${JSON.stringify(corruptDispatchTask)}\n`, 'utf8')
+      const sanitized = await taskStore.listTasks(req)
+      expect(sanitized).toHaveLength(1)
+      expect(sanitized[0]?.dispatch).toBeUndefined()
     })
   })
 

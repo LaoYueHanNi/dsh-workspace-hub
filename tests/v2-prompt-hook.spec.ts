@@ -278,6 +278,7 @@ describe('V2 prompt-hook: 5-role dynamic context & namingRule injection', () => 
     expect(mainline).toContain('已完成 1')
     expect(mainline).toContain('feat/alert-v2')
     expect(mainline).toContain('task_dispatch')
+    expect(mainline).toContain('自动向本会话回传进展')
     // Must stay compact and never dump individual task long descriptions into coordinator prompt.
     expect(mainline).not.toContain('Handle PKCE exchange and persist refresh token securely.')
 

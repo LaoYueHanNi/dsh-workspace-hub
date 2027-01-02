@@ -6,6 +6,7 @@ import {
   type Requirement,
   type RequirementTaskSummary,
   type WorkTask,
+  type WorkTaskDispatchMeta,
   type WorkTaskStatus,
 } from '../../shared/types.ts'
 import type { TaskStoreLike } from '../contracts.ts'
@@ -122,6 +123,28 @@ function parseAndMigrateWorkTask(value: unknown): WorkTask | undefined {
     normalized.blockedReason = blockedReason
   } else {
     delete normalized.blockedReason
+  }
+
+  if (isRecord(value.dispatch)) {
+    const rawBatchId = typeof value.dispatch.batchId === 'string' ? value.dispatch.batchId.trim() : ''
+    const rawBySessionId = typeof value.dispatch.bySessionId === 'string' ? value.dispatch.bySessionId.trim() : ''
+    const rawDispatchedAt = value.dispatch.dispatchedAt
+    const rawReportedRev = value.dispatch.reportedRevision
+    if (rawBatchId !== '' && rawBySessionId !== '' && typeof rawDispatchedAt === 'number' && Number.isFinite(rawDispatchedAt)) {
+      const dispatch: WorkTaskDispatchMeta = {
+        batchId: rawBatchId,
+        bySessionId: rawBySessionId,
+        dispatchedAt: rawDispatchedAt,
+        ...(typeof rawReportedRev === 'number' && Number.isFinite(rawReportedRev)
+          ? { reportedRevision: rawReportedRev }
+          : {}),
+      }
+      normalized.dispatch = dispatch
+    } else {
+      delete normalized.dispatch
+    }
+  } else {
+    delete normalized.dispatch
   }
   return normalized
 }

@@ -153,6 +153,19 @@ export interface WorkTaskHandoff {
   updatedAt: number
 }
 
+export interface WorkTaskDispatchMeta {
+  batchId: string
+  bySessionId: string
+  dispatchedAt: number
+  reportedRevision?: number
+}
+
+export interface TaskHandoffParentNotification {
+  sessionId: string
+  status: 'sent' | 'deferred' | 'skipped' | 'failed'
+  reason?: string
+}
+
 /** Requirement-level persistent task node stored in `<reqDir>/.workspace-hub/tasks.jsonl`. */
 export interface WorkTask {
   /** Human-readable short task identifier within a requirement (e.g. "T-1"). */
@@ -178,6 +191,8 @@ export interface WorkTask {
   /** Optional reason explaining why this task is currently stuck/blocked. */
   blockedReason?: string
   handoff?: WorkTaskHandoff
+  /** Wave dispatch metadata recorded only when dispatched by an Agent session via `task_dispatch` with `autoPrompt: true`. */
+  dispatch?: WorkTaskDispatchMeta
   createdAt: number
   updatedAt: number
 }
@@ -233,6 +248,8 @@ export interface ManagedSessionRecord {
   /** Focused or dispatched WorkTask ID associated with this session. */
   taskId?: string
   parentSessionId?: string
+  /** Session ID that dispatched this session via `task_dispatch` (never written to `parentSessionId`). */
+  dispatchedBySessionId?: string
   source: ManagedSessionSource
   workspaceId?: string
   boundAt: number
@@ -653,7 +670,12 @@ export interface HubRpcResultMap {
   'task.list': { requirementId: string; tasks: WorkTaskView[]; summary: RequirementTaskSummary }
   'task.upsert': { tasks: WorkTaskView[]; summary: RequirementTaskSummary; warnings: HubWarning[] }
   'task.delete': { deleted: boolean; tasks: WorkTaskView[]; summary: RequirementTaskSummary }
-  'task.handoff': { task: WorkTaskView; newlyReadyTasks: WorkTaskView[]; summary: RequirementTaskSummary }
+  'task.handoff': {
+    task: WorkTaskView
+    newlyReadyTasks: WorkTaskView[]
+    summary: RequirementTaskSummary
+    parentNotification?: TaskHandoffParentNotification
+  }
   'task.dispatch': {
     dispatched: TaskDispatchItemResult[]
     failed: TaskDispatchFailure[]

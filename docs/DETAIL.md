@@ -15,8 +15,8 @@ Workspace Hub manages four core entities:
    - `completed` → `in_progress` (reopen)
    - `canceled` → `triage` (reactivate)
    - New requirements may start in `triage`, `shaping`, or `in_progress`, with optional `projectIds`.
-3. **Task (`WorkTask`)**: Stored in `<reqDir>/.workspace-hub/tasks.jsonl` using 4 statuses (`pending`, `in_progress`, `done`, `canceled`) plus optional `blockedReason`. Includes CAS `revision` checks, acyclic `blockedBy` validation (allowing pre-existing edges to canceled blockers while rejecting newly added ones), `writeScopes` overlap warnings, `acceptanceCriteria`, and `handoff` notes. Legacy 6-status files auto-migrate on read (`in_review` → `done`, `blocked` → `pending` + `blockedReason`).
-4. **Session (`ManagedSessionRecord`)**: Each session belongs to at most one panel discussion or one requirement, with roles `discussion`, `coordinator`, `project-focus`, `task` (task execution session without a bound project), and `derived`. Legacy `sessions.json` entries carrying `role: 'coordinator'` with a `taskId` auto-migrate on load to `task` (or `project-focus` when `projectId` is present).
+3. **Task (`WorkTask`)**: Stored in `<reqDir>/.workspace-hub/tasks.jsonl` using 4 statuses (`pending`, `in_progress`, `done`, `canceled`) plus optional `blockedReason`. Includes CAS `revision` checks, acyclic `blockedBy` validation (allowing pre-existing edges to canceled blockers while rejecting newly added ones), `writeScopes` overlap warnings, `acceptanceCriteria`, `handoff` notes, and optional `dispatch` wave metadata (`batchId`, `bySessionId`, `dispatchedAt`, `reportedRevision`) for session-dispatched tasks. Legacy 6-status files auto-migrate on read (`in_review` → `done`, `blocked` → `pending` + `blockedReason`).
+4. **Session (`ManagedSessionRecord`)**: Each session belongs to at most one panel discussion or one requirement, with roles `discussion`, `coordinator`, `project-focus`, `task` (task execution session without a bound project), and `derived`. Sessions spawned via Agent `task_dispatch` record `dispatchedBySessionId` independently from `parentSessionId`, keeping coordinator sessions cleanly separated in the Sessions view. Legacy `sessions.json` entries carrying `role: 'coordinator'` with a `taskId` auto-migrate on load to `task` (or `project-focus` when `projectId` is present).
 
 ## Views and interaction
 
@@ -78,9 +78,9 @@ All tools infer `panelId`, `requirementId`, and `taskId` from the calling sessio
 | `requirement_session_bind` | Write | Bind/unbind sessions; pass `null` to clear project or task tags. |
 | `task_upsert` | Write | Batch-create or update tasks (`expectedRevision` required on updates; `blockedReason: null` unblocks); returns modified and newly ready tasks only. |
 | `task_ready` | Read | List ready, in-progress, and blocked tasks plus write-scope overlaps; pass `includeAll: true` for all tasks. |
-| `task_dispatch` | Write | Coordinator dispatch tool: opens sessions, claims tasks, and sends instructions, returning `{ dispatched, failed, warnings }`. |
+| `task_dispatch` | Write | Coordinator dispatch tool: opens sessions, claims tasks, records wave dispatch metadata for the calling session, and sends instructions, returning `{ dispatched, failed, warnings }`. |
 | `task_claim` | Write | Explicit claim tool for task, project-focus, or derived sessions before starting work. |
-| `task_handoff` | Write | Record `done` or `blocked` handoff notes (`expectedRevision` required for non-owner callers). |
+| `task_handoff` | Write | Record `done` or `blocked` handoff notes (`expectedRevision` required for non-owner callers); for session-dispatched batches, queues an aggregated wave callback to the dispatching session when the batch finishes, unlocks downstream tasks, or becomes blocked. |
 
 Slash commands (optionally registered via `ctx.commands`):
 

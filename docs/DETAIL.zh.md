@@ -15,8 +15,8 @@
    - `completed`（已完成）→ `in_progress`（重新打开）
    - `canceled`（已取消）→ `triage`（重新激活）
    - 创建需求时允许初始阶段为 `triage` / `shaping` / `in_progress`，且 `projectIds` 可选。
-3. **任务（`WorkTask`）**：存储在 `<需求目录>/.workspace-hub/tasks.jsonl`，采用 4 态模型（`pending` / `in_progress` / `done` / `canceled`）加可选 `blockedReason`（说明卡住原因），支持 `revision` 并发版本检查、`blockedBy` 依赖环检测、`writeScopes` 改动范围重叠提示、`acceptanceCriteria` 验收标准与 `handoff` 完成说明。读取旧版 6 态数据时会自动把 `in_review` 转为 `done`、`blocked` 转为 `pending` + `blockedReason`。
-4. **会话（`ManagedSessionRecord`）**：每个会话最多归属 1 个面板讨论或 1 个需求，角色包括讨论（`discussion`）、统筹（`coordinator`）、项目（`project-focus`）、任务（`task`，无指定项目但绑定具体任务的执行会话）与子会话（`derived`）。加载旧版 `sessions.json` 时会自动把带 `taskId` 的 `coordinator` 记录迁移为 `task`（或有 `projectId` 时为 `project-focus`）。
+3. **任务（`WorkTask`）**：存储在 `<需求目录>/.workspace-hub/tasks.jsonl`，采用 4 态模型（`pending` / `in_progress` / `done` / `canceled`）加可选 `blockedReason`（说明卡住原因），支持 `revision` 并发版本检查、`blockedBy` 依赖环检测、`writeScopes` 改动范围重叠提示、`acceptanceCriteria` 验收标准、`handoff` 完成说明，以及由会话 `task_dispatch` 派发时记录的可选 `dispatch` 波次元数据（`batchId`、`bySessionId`、`dispatchedAt`、`reportedRevision`）。读取旧版 6 态数据时会自动把 `in_review` 转为 `done`、`blocked` 转为 `pending` + `blockedReason`。
+4. **会话（`ManagedSessionRecord`）**：每个会话最多归属 1 个面板讨论或 1 个需求，角色包括讨论（`discussion`）、统筹（`coordinator`）、项目（`project-focus`）、任务（`task`，无指定项目但绑定具体任务的执行会话）与子会话（`derived`）。由会话通过 `task_dispatch` 派发出的会话单独记录 `dispatchedBySessionId`（不写入 `parentSessionId`），保持「统筹会话」与任务/项目会话的左右分栏纯净。加载旧版 `sessions.json` 时会自动把带 `taskId` 的 `coordinator` 记录迁移为 `task`（或有 `projectId` 时为 `project-focus`）。
 
 ## 视图与交互
 
@@ -78,9 +78,9 @@ $DSH_HOME/workspace-hub/
 | `requirement_session_bind` | 写入 | 关联或取消关联会话，支持传 `null` 清除项目/任务标签。 |
 | `task_upsert` | 写入 | 批量新增或更新任务（更新已有任务必须带 `expectedRevision`），支持 `blockedReason: null` 解除卡住，仅返回改动项与新解锁的可开始任务。 |
 | `task_ready` | 只读 | 查询可开始、进行中、卡住/等依赖的任务及改动范围冲突；传 `includeAll: true` 返回全部任务。 |
-| `task_dispatch` | 写入 | 统筹会话派发就绪任务：开新会话、认领任务并发送说明，返回 `{ dispatched, failed, warnings }`。 |
+| `task_dispatch` | 写入 | 统筹会话派发就绪任务：开新会话、认领任务、记录批次派发来源并发送说明，返回 `{ dispatched, failed, warnings }`。 |
 | `task_claim` | 写入 | 任务会话、项目会话或子会话在动手前显式认领任务，将任务标记为进行中并绑定负责会话。 |
-| `task_handoff` | 写入 | 提交任务完成说明（`done` 或 `blocked`）；非负责会话调用时必须带 `expectedRevision`。 |
+| `task_handoff` | 写入 | 提交任务完成说明（`done` 或 `blocked`）；非负责会话调用时必须带 `expectedRevision`。对会话派发的任务，在批次收齐、解锁新下游任务或卡住时自动排队汇总回传给发起派发的父会话（返回 `parentNotification`）。 |
 
 斜杠命令（可选注册于 `ctx.commands`）：
 

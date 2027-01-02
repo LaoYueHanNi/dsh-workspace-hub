@@ -289,6 +289,7 @@ export interface BindSessionStoreInput {
   projectId?: string | null
   taskId?: string | null
   parentSessionId?: string
+  dispatchedBySessionId?: string
   source: ManagedSessionSource
   workspaceId?: string
   boundAt?: number
@@ -300,6 +301,7 @@ export interface UpdateSessionStorePatch {
   projectId?: string | null
   taskId?: string | null
   parentSessionId?: string | null
+  dispatchedBySessionId?: string | null
   workspaceId?: string | null
 }
 
@@ -590,8 +592,12 @@ export interface TaskServiceLike {
     expectedRevision?: number
     reassign?: boolean
     publishEvent?: boolean
+    dispatch?: { batchId: string; bySessionId: string; dispatchedAt?: number } | null
   }): Promise<{ task: WorkTaskView; summary: RequirementTaskSummary }>
-  dispatchTasks(input: HubRpcPayloadMap['task.dispatch']): Promise<HubRpcResultMap['task.dispatch']>
+  dispatchTasks(
+    input: HubRpcPayloadMap['task.dispatch'],
+    options?: { callerSessionId?: string },
+  ): Promise<HubRpcResultMap['task.dispatch']>
   getReadySummary(
     requirementId: string,
     projectId?: string,

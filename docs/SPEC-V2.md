@@ -188,6 +188,13 @@ export interface WorkTaskHandoff {
   updatedAt: number
 }
 
+export interface WorkTaskDispatchMeta {
+  batchId: string
+  bySessionId: string
+  dispatchedAt: number
+  reportedRevision?: number
+}
+
 /** 需求级跨会话持久化任务节点（存放于 <reqDir>/.workspace-hub/tasks.jsonl） */
 export interface WorkTask {
   /** 需求内可读短编号，如 "T-1"、"T-2" */
@@ -213,6 +220,8 @@ export interface WorkTask {
   sessionIds: string[]
   /** 任务完成或交接时的结构化回执 */
   handoff?: WorkTaskHandoff
+  /** 仅由会话经 `task_dispatch`（autoPrompt: true）派发时记录的波次回传元数据 */
+  dispatch?: WorkTaskDispatchMeta
   createdAt: number
   updatedAt: number
 }
@@ -247,6 +256,8 @@ export interface ManagedSessionRecord {
   /** 当前聚焦或派发绑定的 WorkTask ID */
   taskId?: string
   parentSessionId?: string
+  /** 发起 `task_dispatch` 的父会话 ID（独立于 `parentSessionId`，不改变左右分栏结构） */
+  dispatchedBySessionId?: string
   source: ManagedSessionSource
   workspaceId?: string
   boundAt: number
@@ -351,7 +362,7 @@ $DSH_HOME/workspace-hub/
 | 会话归属与角色 | 注入内容 | 核心职责约束 |
 |---|---|---|
 | `panel-discussion` | 讨论会话指引 +（非空时）面板 `namingRule` | 收敛目标、范围与验收标准；用 `panel_overview` 查重 → `requirement_create` 建需求 → 可选 `task_upsert` 产出初始任务；不直接改业务代码 |
-| `requirement / coordinator` | 需求统筹指引 + 当前任务紧凑摘要与建议阶段提示 + 面板 `namingRule` | 维护任务和依赖，用 `task_dispatch` 派发任务（`session_create`/`session_send` 仅用于临时协作），推进需求阶段 |
+| `requirement / coordinator` | 需求统筹指引 + 当前任务紧凑摘要与建议阶段提示 + 面板 `namingRule` | 维护任务和依赖，用 `task_dispatch` 派发任务（并在批次收齐、解锁下游或卡住时自动接收回传；`session_create`/`session_send` 仅用于临时协作），推进需求阶段 |
 | `requirement / project-focus` | 项目会话指引（需求目录、唯一附属项目、若绑定 `taskId` 则附带任务目标/验收标准/`writeScopes`） | 只改绑定项目；动手前先调用 `task_claim`，完成后调用 `task_handoff` 写回完成说明 |
 | `requirement / task` | 任务执行指引（需求目录、关联项目概览、绑定任务的目标/验收标准/`writeScopes`） | 聚焦执行并验证当前任务；不调用 `task_dispatch` 派发其他任务、不调用 `requirement_update` 推进需求阶段；完成后调用 `task_handoff` 写回说明 |
 | `requirement / derived` | 需求子会话指引（所属需求、需求目录、可选绑定任务详情） | 聚焦子目标；动手前先调用 `task_claim`，完成后调用 `task_handoff` 写回结果 |
@@ -366,9 +377,9 @@ $DSH_HOME/workspace-hub/
 4. **`requirement_session_bind`**（写入）：绑定/解绑会话并强制单归属唯一性，支持显式传 `projectId: null` / `taskId: null` 清空标签。
 5. **`task_upsert`**（写入）：批量创建或更新任务（更新已有任务必填 `expectedRevision`），支持 `blockedReason: null` 解除卡住，返回本次改动任务及新解锁的可开始任务。
 6. **`task_ready`**（只读）：查询可开始、进行中、卡住/等依赖的任务和改动范围重叠提示；支持 `includeAll: true` 返回全量任务。
-7. **`task_dispatch`**（写入）：统筹会话专用派发工具，为就绪任务开新会话、认领并发送任务说明，返回 `{ dispatched, failed, warnings }`。
+7. **`task_dispatch`**（写入）：统筹会话专用派发工具，为就绪任务开新会话、认领、记录批次派发来源（`WorkTask.dispatch` 与 `dispatchedBySessionId`）并发送任务说明，返回 `{ dispatched, failed, warnings }`。
 8. **`task_claim`**（写入）：任务会话、项目会话与子会话专用认领工具，把就绪任务设为 `in_progress` 并记录负责会话。
-9. **`task_handoff`**（写入）：将任务标记为 `done`（清空 `blockedReason`）或 `blocked`（保持 `in_progress` 并写入 `blockedReason`），非负责会话调用时必填 `expectedRevision`，并返回新解锁的可开始任务。
+9. **`task_handoff`**（写入）：将任务标记为 `done`（清空 `blockedReason`）或 `blocked`（保持 `in_progress` 并写入 `blockedReason`），非负责会话调用时必填 `expectedRevision`，返回新解锁的可开始任务；若该任务由会话通过 `task_dispatch` 派发，则在串行事务内按批次判定触发条件（卡住 / 解锁下游 / 批次收齐），并在事务外以 `mode: 'queue'` 自动汇总回传给发起派发的父会话（返回 `parentNotification`）。
 
 ### 5.3 半自动任务派发（Single Dispatch & Batch Fan-Out）
 
@@ -381,7 +392,7 @@ $DSH_HOME/workspace-hub/
    - 用户在需求驾驶舱勾选多个 `ready` 任务，点击「批量派发」；
    - 弹窗预检选定任务之间的 `writeScopes` 是否重叠（有重叠时高亮提示，由用户确认继续或取消重叠项）；
    - 确认后依次为每个选中任务创建隔离会话（按各自 `projectId` 路由到对应聚焦工作区或需求工作区）、标记 `in_progress` 并投递任务启动指令，用户留在工作台通过 Attention Bar 监控并行进展。
-   - **明确不做**：任务完成后 Host **绝不**自动无人值守拉起下一波任务；仅通过 SSE 更新 UI 并将新解锁的 Ready 任务高亮呈现在待派发区。
+   - **波次回传闭环（仅限会话 `task_dispatch` 派发）**：由统筹会话通过 `task_dispatch`（`autoPrompt: true`）派发的批次任务在卡住、解锁新下游任务或整批收齐时，Host 以 `[Workspace Hub · 派发任务进度回报]` 排队回传汇总进展给发起派发的父会话（UI 手动派发不触发）；Host 依然**绝不**自动无人值守拉起下一波任务，由统筹会话审视产出后再决定继续派发或停下向用户汇报。
 
 ---
 

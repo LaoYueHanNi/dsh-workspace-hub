@@ -174,7 +174,7 @@ export function buildRequirementCoordinatorPromptText(
     ...formatCompactTaskSummary(requirement, taskSummary),
     '1. 用 `task_ready` 查看可开始、进行中和卡住的任务，用 `task_upsert` 拆分和更新任务（更新已有任务需带 `expectedRevision`），用 `task_handoff` 记录完成说明。',
     '2. 用 `requirement_update` 同步需求说明、阶段（`triage`/`shaping`/`in_progress`/`in_review`/`completed`/`canceled`）、关联项目和 `planArtifacts`。',
-    '3. 派发任务一律用 `task_dispatch`；`session_create` / `session_send` 只用于和任务无关的临时协作。若直接改代码，先读对应项目的 `AGENTS.md`。',
+    '3. 派发任务一律用 `task_dispatch`（通过其派发的任务会在批次收齐、解锁下游任务或卡住时自动向本会话回传进展）；`session_create` / `session_send` 只用于和任务无关的临时协作。若直接改代码，先读对应项目的 `AGENTS.md`。',
     '4. 验收通过后，调用 `requirement_update` 将阶段推进到 `in_review` 或 `completed`（不会删除工作区或 Worktree）。',
   ].join('\n')
 }

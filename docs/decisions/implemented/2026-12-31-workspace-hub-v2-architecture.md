@@ -18,7 +18,7 @@ Status: implemented
 ## Decision
 
 > [!NOTE]
-> 本决策中的任务派发与认领设计已于 2027-01-01 由 [DR: 统一任务派发与认领闭环](../implemented/2027-01-01-unified-task-dispatch.md) 取代；任务 6 状态枚举设计已于 2027-01-01 由 [DR: 任务状态精简为四态并支持 blockedReason 与已有取消依赖宽容校验](../implemented/2027-01-01-work-task-status-simplification.md) 取代；4 类会话角色与 Prompt 注入模型已于 2027-01-02 由 [DR: 独立 `task` 任务会话角色与存量派发记录迁移](../implemented/2027-01-02-task-session-role.md) 扩展为 5 类角色（新增独立 `task` 任务执行会话）。
+> 本决策中的任务派发与认领设计已于 2027-01-01 由 [DR: 统一任务派发与认领闭环](../implemented/2027-01-01-unified-task-dispatch.md) 取代，并于 2027-01-02 由 [DR: 会话派发任务的波次回传与父会话闭环](../implemented/2027-01-02-task-dispatch-wave-callback.md) 补充「谁派发，向谁闭环」的波次回传机制；任务 6 状态枚举设计已于 2027-01-01 由 [DR: 任务状态精简为四态并支持 blockedReason 与已有取消依赖宽容校验](../implemented/2027-01-01-work-task-status-simplification.md) 取代；4 类会话角色与 Prompt 注入模型已于 2027-01-02 由 [DR: 独立 `task` 任务会话角色与存量派发记录迁移](../implemented/2027-01-02-task-session-role.md) 扩展为 5 类角色（新增独立 `task` 任务执行会话）。
 
 Workspace Hub V2 采用彻底清零重写落地，直接启用 `version: 2` 存储与通信协议，不提供 V1 `store.json` 自动迁移与旧 RPC 兼容层：
 

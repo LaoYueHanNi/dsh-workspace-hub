@@ -69,6 +69,7 @@ export function createHubRuntimeServices(deps: CreateHubRuntimeServicesDeps): {
     dsh,
     requirementService: requirements,
     eventBus: deps.eventBus,
+    onWarning: message => deps.ctx.logger?.warn?.(`[workspace-hub] ${message}`),
   })
 
   const delivery = new DeliveryService({

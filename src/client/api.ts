@@ -414,7 +414,7 @@ export const hubApi = {
 
   handoffTask: (
     payload: TaskHandoffInput,
-  ): Promise<{ task: WorkTaskView; newlyReadyTasks: WorkTaskView[]; summary: RequirementTaskSummary }> =>
+  ): Promise<HubRpcResultMap['task.handoff']> =>
     callHubRpc('task.handoff', payload),
 
   dispatchTasks: (

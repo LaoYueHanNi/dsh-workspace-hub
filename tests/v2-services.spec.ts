@@ -6,6 +6,7 @@ import type { GitWorktreeBridgeService, HubDomainEvent } from '../src/shared/typ
 import { normalizePath, pathCompareKey } from '../src/shared/naming.ts'
 import { HubDomainError } from '../src/host/errors.ts'
 import { HubEventBus } from '../src/host/event-bus.ts'
+import { SESSION_TOOLS_ENVELOPE_RE } from '../src/host/session-bridge.ts'
 import { createHubRuntimeServices } from '../src/host/services/hub-runtime.ts'
 import {
   createFakeAgentsMdSync,
@@ -969,5 +970,435 @@ describe('V2 Host Domain Services (Panel, Requirement, Task, Delivery, HubRuntim
     expect(env.registry.getSnapshot().sessions[apiTaskSess.sessionId]?.projectId).toBeUndefined()
     expect(env.registry.getSnapshot().sessions[plainProjectSess.sessionId]?.role).toBe('coordinator')
     expect(env.registry.getSnapshot().sessions[plainProjectSess.sessionId]?.projectId).toBeUndefined()
+  })
+
+  it('delivers dispatch wave callbacks to dispatching parent session across single, parallel batch, early unlock, blocked, concurrency, UI silence, and degradation guards', async () => {
+    const root = await makeTempDir()
+    const repoApi = join(root, 'repo-api')
+    await mkdir(repoApi, { recursive: true })
+
+    const env = setupRuntime({ enablePromptDispatch: true })
+    const { panel } = await env.services.panels.createPanel({
+      name: 'Callback Suite',
+      panelRoot: join(root, 'panel-cb'),
+      projects: [{ id: 'proj_api', name: 'api', path: repoApi }],
+    })
+    const { requirement: req } = await env.services.requirements.createRequirement({
+      panelId: panel.id,
+      title: 'Wave Callback Flow',
+      status: 'in_progress',
+      projectIds: ['proj_api'],
+    })
+
+    const coord = await env.services.requirements.createSession({ requirementId: req.id })
+    const coord2 = await env.services.requirements.createSession({ requirementId: req.id, title: 'Coord Backup' })
+
+    const promptsFor = (sid: string) => env.fakeDsh.promptRequests.filter(p => p.sessionId === sid)
+
+    // 1. Single task dispatch by coordinator -> handoff(done) immediately reports back with formatted message.
+    await env.services.tasks.upsertTasks({
+      requirementId: req.id,
+      items: [{ id: 'T-1', title: 'Single task', projectId: 'proj_api' }],
+    })
+    const d1 = await env.services.tasks.dispatchTasks(
+      { requirementId: req.id, taskIds: ['T-1'], autoPrompt: true },
+      { callerSessionId: coord.sessionId },
+    )
+    expect(d1.dispatched).toHaveLength(1)
+    expect(d1.dispatched[0]!.record.dispatchedBySessionId).toBe(coord.sessionId)
+    expect(d1.dispatched[0]!.record.parentSessionId).toBeUndefined()
+
+    const h1 = await env.services.tasks.handoffTask(
+      {
+        requirementId: req.id,
+        taskId: 'T-1',
+        status: 'done',
+        summary: 'Implemented auth middleware',
+        verification: 'pnpm test passed',
+        artifacts: ['src/auth.ts'],
+      },
+      { callerSessionId: d1.dispatched[0]!.sessionId },
+    )
+    expect(h1.parentNotification).toEqual({ sessionId: coord.sessionId, status: 'sent' })
+    expect(h1.task.dispatch?.reportedRevision).toBe(h1.task.revision)
+
+    const coordPrompts1 = promptsFor(coord.sessionId)
+    expect(coordPrompts1).toHaveLength(1)
+    expect(coordPrompts1[0]!.mode).toBe('queue')
+    expect(coordPrompts1[0]!.text.startsWith('[Workspace Hub · 派发任务进度回报]')).toBe(true)
+    expect(SESSION_TOOLS_ENVELOPE_RE.test(coordPrompts1[0]!.text)).toBe(false)
+    expect(coordPrompts1[0]!.text).toContain('Wave Callback Flow')
+    expect(coordPrompts1[0]!.text).toContain(req.id)
+    expect(coordPrompts1[0]!.text).toContain('批次全部完成')
+    expect(coordPrompts1[0]!.text).toContain('T-1')
+    expect(coordPrompts1[0]!.text).toContain('Implemented auth middleware')
+    expect(coordPrompts1[0]!.text).toContain('pnpm test passed')
+    expect(coordPrompts1[0]!.text).toContain('src/auth.ts')
+    expect(coordPrompts1[0]!.text).toContain('in_review')
+
+    // 2. Batch dispatch of 3 parallel tasks -> first 2 defer, 3rd sends one combined summary of all 3.
+    await env.services.tasks.upsertTasks({
+      requirementId: req.id,
+      items: [
+        { id: 'T-2', title: 'Parallel A' },
+        { id: 'T-3', title: 'Parallel B' },
+        { id: 'T-4', title: 'Parallel C' },
+      ],
+    })
+    const dBatch3 = await env.services.tasks.dispatchTasks(
+      { requirementId: req.id, taskIds: ['T-2', 'T-3', 'T-4'], autoPrompt: true },
+      { callerSessionId: coord.sessionId },
+    )
+    expect(dBatch3.dispatched).toHaveLength(3)
+    const s2 = dBatch3.dispatched.find(d => d.taskId === 'T-2')!.sessionId
+    const s3 = dBatch3.dispatched.find(d => d.taskId === 'T-3')!.sessionId
+    const s4 = dBatch3.dispatched.find(d => d.taskId === 'T-4')!.sessionId
+
+    const h2 = await env.services.tasks.handoffTask(
+      { requirementId: req.id, taskId: 'T-2', status: 'done', summary: 'Summary A' },
+      { callerSessionId: s2 },
+    )
+    expect(h2.parentNotification).toEqual({ sessionId: coord.sessionId, status: 'deferred' })
+    expect(promptsFor(coord.sessionId)).toHaveLength(1)
+
+    const h3 = await env.services.tasks.handoffTask(
+      { requirementId: req.id, taskId: 'T-3', status: 'done', summary: 'Summary B' },
+      { callerSessionId: s3 },
+    )
+    expect(h3.parentNotification).toEqual({ sessionId: coord.sessionId, status: 'deferred' })
+    expect(promptsFor(coord.sessionId)).toHaveLength(1)
+
+    const h4 = await env.services.tasks.handoffTask(
+      { requirementId: req.id, taskId: 'T-4', status: 'done', summary: 'Summary C' },
+      { callerSessionId: s4 },
+    )
+    expect(h4.parentNotification).toEqual({ sessionId: coord.sessionId, status: 'sent' })
+    expect(promptsFor(coord.sessionId)).toHaveLength(2)
+    const msgBatch3 = promptsFor(coord.sessionId)[1]!.text
+    expect(msgBatch3).toContain('Summary A')
+    expect(msgBatch3).toContain('Summary B')
+    expect(msgBatch3).toContain('Summary C')
+    expect(msgBatch3).toContain('批次全部完成')
+
+    // 3. Batch of 4 where T-5/T-6/T-7 unlock downstream T-9 while T-8 stays in flight ->
+    //    unlock triggers early callback for T-5/T-6/T-7 (noting T-8 in flight and T-9 newly ready);
+    //    when T-8 finishes later, only T-8 is reported (no duplicate T-5/T-6/T-7 summaries).
+    await env.services.tasks.upsertTasks({
+      requirementId: req.id,
+      items: [
+        { id: 'T-5', title: 'Wave Part 1' },
+        { id: 'T-6', title: 'Wave Part 2' },
+        { id: 'T-7', title: 'Wave Part 3' },
+        { id: 'T-8', title: 'Wave Slow Part 4' },
+        { id: 'T-9', title: 'Downstream Integration', blockedBy: ['T-5', 'T-6', 'T-7'] },
+      ],
+    })
+    const dBatch4 = await env.services.tasks.dispatchTasks(
+      { requirementId: req.id, taskIds: ['T-5', 'T-6', 'T-7', 'T-8'], autoPrompt: true },
+      { callerSessionId: coord.sessionId },
+    )
+    const sidOf = (tid: string) => dBatch4.dispatched.find(d => d.taskId === tid)!.sessionId
+
+    expect(
+      (await env.services.tasks.handoffTask(
+        { requirementId: req.id, taskId: 'T-5', status: 'done', summary: 'Done 5' },
+        { callerSessionId: sidOf('T-5') },
+      )).parentNotification,
+    ).toEqual({ sessionId: coord.sessionId, status: 'deferred' })
+    expect(
+      (await env.services.tasks.handoffTask(
+        { requirementId: req.id, taskId: 'T-6', status: 'done', summary: 'Done 6' },
+        { callerSessionId: sidOf('T-6') },
+      )).parentNotification,
+    ).toEqual({ sessionId: coord.sessionId, status: 'deferred' })
+
+    const h7Unlock = await env.services.tasks.handoffTask(
+      { requirementId: req.id, taskId: 'T-7', status: 'done', summary: 'Done 7' },
+      { callerSessionId: sidOf('T-7') },
+    )
+    expect(h7Unlock.newlyReadyTasks.map(t => t.id)).toEqual(['T-9'])
+    expect(h7Unlock.parentNotification).toEqual({ sessionId: coord.sessionId, status: 'sent' })
+    expect(promptsFor(coord.sessionId)).toHaveLength(3)
+    const unlockMsg = promptsFor(coord.sessionId)[2]!.text
+    expect(unlockMsg).toContain('已解锁新下游任务')
+    expect(unlockMsg).toContain('Done 5')
+    expect(unlockMsg).toContain('Done 6')
+    expect(unlockMsg).toContain('Done 7')
+    expect(unlockMsg).toContain('T-8')
+    expect(unlockMsg).toContain('同批仍在进行的任务')
+    expect(unlockMsg).toContain('T-9')
+    expect(unlockMsg).toContain('新解锁的可开始任务')
+
+    const h8Finish = await env.services.tasks.handoffTask(
+      { requirementId: req.id, taskId: 'T-8', status: 'done', summary: 'Done 8' },
+      { callerSessionId: sidOf('T-8') },
+    )
+    expect(h8Finish.parentNotification).toEqual({ sessionId: coord.sessionId, status: 'sent' })
+    expect(promptsFor(coord.sessionId)).toHaveLength(4)
+    const tailMsg = promptsFor(coord.sessionId)[3]!.text
+    expect(tailMsg).toContain('Done 8')
+    expect(tailMsg).not.toContain('Done 5')
+    expect(tailMsg).not.toContain('Done 6')
+    expect(tailMsg).not.toContain('Done 7')
+
+    // 4. Blocked task reports immediately with blockedReason even while sibling stays in flight.
+    await env.services.tasks.upsertTasks({
+      requirementId: req.id,
+      items: [
+        { id: 'T-10', title: 'Blocked Candidate' },
+        { id: 'T-11', title: 'Sibling Running' },
+      ],
+    })
+    const dBlk = await env.services.tasks.dispatchTasks(
+      { requirementId: req.id, taskIds: ['T-10', 'T-11'], autoPrompt: true },
+      { callerSessionId: coord.sessionId },
+    )
+    const s10 = dBlk.dispatched.find(d => d.taskId === 'T-10')!.sessionId
+    const s11 = dBlk.dispatched.find(d => d.taskId === 'T-11')!.sessionId
+    const h10Blocked = await env.services.tasks.handoffTask(
+      { requirementId: req.id, taskId: 'T-10', status: 'blocked', summary: 'Missing Stripe webhook secret' },
+      { callerSessionId: s10 },
+    )
+    expect(h10Blocked.parentNotification).toEqual({ sessionId: coord.sessionId, status: 'sent' })
+    expect(promptsFor(coord.sessionId)).toHaveLength(5)
+    const blockedMsg = promptsFor(coord.sessionId)[4]!.text
+    expect(blockedMsg).toContain('有任务卡住')
+    expect(blockedMsg).not.toContain('批次全部完成')
+    expect(blockedMsg).toContain('Missing Stripe webhook secret')
+    expect(blockedMsg).toContain('T-11')
+
+    // Finishing T-11 drains the batch; since T-10 is still stuck, message notes remaining blocked task and does not duplicate T-10.
+    const h11Done = await env.services.tasks.handoffTask(
+      { requirementId: req.id, taskId: 'T-11', status: 'done', summary: 'Sibling finished' },
+      { callerSessionId: s11 },
+    )
+    expect(h11Done.parentNotification).toEqual({ sessionId: coord.sessionId, status: 'sent' })
+    expect(promptsFor(coord.sessionId)).toHaveLength(6)
+    expect(promptsFor(coord.sessionId)[5]!.text).toContain('Sibling finished')
+    expect(promptsFor(coord.sessionId)[5]!.text).not.toContain('Missing Stripe webhook secret')
+
+    // 5. Concurrent handoff calls in the same batch deliver exactly ONE aggregated callback.
+    await env.services.tasks.upsertTasks({
+      requirementId: req.id,
+      items: [
+        { id: 'T-12', title: 'Concurrent 1' },
+        { id: 'T-13', title: 'Concurrent 2' },
+        { id: 'T-14', title: 'Concurrent 3' },
+      ],
+    })
+    const dConc = await env.services.tasks.dispatchTasks(
+      { requirementId: req.id, taskIds: ['T-12', 'T-13', 'T-14'], autoPrompt: true },
+      { callerSessionId: coord.sessionId },
+    )
+    const beforeConc = promptsFor(coord.sessionId).length
+    const concResults = await Promise.all(
+      dConc.dispatched.map(item =>
+        env.services.tasks.handoffTask(
+          { requirementId: req.id, taskId: item.taskId, status: 'done', summary: `Conc ${item.taskId}` },
+          { callerSessionId: item.sessionId },
+        ),
+      ),
+    )
+    const statuses = concResults.map(r => r.parentNotification?.status).sort()
+    expect(statuses).toEqual(['deferred', 'deferred', 'sent'])
+    expect(promptsFor(coord.sessionId)).toHaveLength(beforeConc + 1)
+    const concMsg = promptsFor(coord.sessionId)[beforeConc]!.text
+    expect(concMsg).toContain('Conc T-12')
+    expect(concMsg).toContain('Conc T-13')
+    expect(concMsg).toContain('Conc T-14')
+
+    // 6. UI dispatch (no callerSessionId) never records dispatch meta or sends parent notifications.
+    await env.services.tasks.upsertTasks({
+      requirementId: req.id,
+      items: [{ id: 'T-15', title: 'UI Dispatched Task' }],
+    })
+    const dUi = await env.services.tasks.dispatchTasks({
+      requirementId: req.id,
+      taskIds: ['T-15'],
+      autoPrompt: true,
+    })
+    expect(dUi.dispatched[0]!.record.dispatchedBySessionId).toBeUndefined()
+    const beforeUi = promptsFor(coord.sessionId).length
+    const hUi = await env.services.tasks.handoffTask(
+      { requirementId: req.id, taskId: 'T-15', status: 'done', summary: 'UI done' },
+      { callerSessionId: dUi.dispatched[0]!.sessionId },
+    )
+    expect(hUi.parentNotification).toBeUndefined()
+    expect(promptsFor(coord.sessionId)).toHaveLength(beforeUi)
+
+    // 7. Guards: self-handoff, archived parent, unbound parent, prompt dispatch unavailable, promptSession throwing.
+    await env.services.tasks.upsertTasks({
+      requirementId: req.id,
+      items: [
+        { id: 'T-16', title: 'Self Handoff Guard' },
+        { id: 'T-17', title: 'Archived Parent Guard' },
+        { id: 'T-18', title: 'Unbound Parent Guard' },
+        { id: 'T-19', title: 'Prompt Unavailable Guard' },
+        { id: 'T-20', title: 'Prompt Throw Guard' },
+      ],
+    })
+
+    // 7a. Self-handoff skips to prevent loop.
+    const dSelf = await env.services.tasks.dispatchTasks(
+      { requirementId: req.id, taskIds: ['T-16'], autoPrompt: true },
+      { callerSessionId: coord.sessionId },
+    )
+    const rev16 = (await env.services.tasks.listTasks({ requirementId: req.id })).tasks.find(t => t.id === 'T-16')!.revision
+    const hSelf = await env.services.tasks.handoffTask(
+      { requirementId: req.id, taskId: 'T-16', expectedRevision: rev16, status: 'done', summary: 'Parent finished directly' },
+      { callerSessionId: coord.sessionId },
+    )
+    expect(hSelf.parentNotification).toEqual({
+      sessionId: coord.sessionId,
+      status: 'skipped',
+      reason: 'self-handoff',
+    })
+    expect(dSelf.dispatched[0]!.sessionId).not.toBe(coord.sessionId)
+
+    // 7b. Archived parent skips gracefully.
+    const dArch = await env.services.tasks.dispatchTasks(
+      { requirementId: req.id, taskIds: ['T-17'], autoPrompt: true },
+      { callerSessionId: coord2.sessionId },
+    )
+    env.fakeDsh.archivedSessionIds.add(coord2.sessionId)
+    const hArch = await env.services.tasks.handoffTask(
+      { requirementId: req.id, taskId: 'T-17', status: 'done', summary: 'Done while parent archived' },
+      { callerSessionId: dArch.dispatched[0]!.sessionId },
+    )
+    expect(hArch.parentNotification).toEqual({
+      sessionId: coord2.sessionId,
+      status: 'skipped',
+      reason: 'parent-session-archived',
+    })
+    env.fakeDsh.archivedSessionIds.delete(coord2.sessionId)
+
+    // 7c. Unbound parent skips gracefully.
+    const dUnbound = await env.services.tasks.dispatchTasks(
+      { requirementId: req.id, taskIds: ['T-18'], autoPrompt: true },
+      { callerSessionId: coord2.sessionId },
+    )
+    await env.registry.unbindSession(coord2.sessionId)
+    const hUnbound = await env.services.tasks.handoffTask(
+      { requirementId: req.id, taskId: 'T-18', status: 'done', summary: 'Done while parent unbound' },
+      { callerSessionId: dUnbound.dispatched[0]!.sessionId },
+    )
+    expect(hUnbound.parentNotification).toEqual({
+      sessionId: coord2.sessionId,
+      status: 'skipped',
+      reason: 'parent-session-not-found',
+    })
+
+    // 7d. promptDispatch unavailable skips gracefully.
+    const dUnavail = await env.services.tasks.dispatchTasks(
+      { requirementId: req.id, taskIds: ['T-19'], autoPrompt: true },
+      { callerSessionId: coord.sessionId },
+    )
+    env.fakeDsh.setPromptDispatchEnabled(false)
+    const hUnavail = await env.services.tasks.handoffTask(
+      { requirementId: req.id, taskId: 'T-19', status: 'done', summary: 'Done without prompt service' },
+      { callerSessionId: dUnavail.dispatched[0]!.sessionId },
+    )
+    expect(hUnavail.parentNotification).toEqual({
+      sessionId: coord.sessionId,
+      status: 'skipped',
+      reason: 'prompt-dispatch-unavailable',
+    })
+    env.fakeDsh.setPromptDispatchEnabled(true)
+
+    // 7e. promptSession throwing logs a warning and returns failed without rolling back handoff.
+    const dFail = await env.services.tasks.dispatchTasks(
+      { requirementId: req.id, taskIds: ['T-20'], autoPrompt: true },
+      { callerSessionId: coord.sessionId },
+    )
+    const origPrompt = env.dsh.promptSession.bind(env.dsh)
+    env.dsh.promptSession = async () => {
+      throw new Error('parent session busy error')
+    }
+    const warnBefore = env.fakeDsh.warnings.length
+    const hFail = await env.services.tasks.handoffTask(
+      { requirementId: req.id, taskId: 'T-20', status: 'done', summary: 'Done despite callback error' },
+      { callerSessionId: dFail.dispatched[0]!.sessionId },
+    )
+    env.dsh.promptSession = origPrompt
+    expect(hFail.task.status).toBe('done')
+    expect(hFail.parentNotification).toEqual({
+      sessionId: coord.sessionId,
+      status: 'failed',
+      reason: 'parent session busy error',
+    })
+    expect(env.fakeDsh.warnings.length).toBeGreaterThan(warnBefore)
+
+    // 8. Dispatch metadata cleanup & rollback:
+    // - UI reassign clears old task.dispatch
+    // - Session reassign overwrites with new batchId/bySessionId
+    // - upsertTasks reopening done task to pending clears old task.dispatch
+    // - promptSession failure during reassign restores previous task.dispatch
+    await env.services.tasks.upsertTasks({
+      requirementId: req.id,
+      items: [
+        { id: 'T-21', title: 'Reassign & Rollback Target' },
+        { id: 'T-22', title: 'Reopen Target' },
+      ],
+    })
+    const d21 = await env.services.tasks.dispatchTasks(
+      { requirementId: req.id, taskIds: ['T-21'], autoPrompt: true },
+      { callerSessionId: coord.sessionId },
+    )
+    const t21InitialDispatch = (await env.services.tasks.listTasks({ requirementId: req.id }))
+      .tasks.find(t => t.id === 'T-21')!.dispatch
+    expect(t21InitialDispatch?.bySessionId).toBe(coord.sessionId)
+
+    // Prompt failure on reassign restores previous dispatch metadata.
+    env.dsh.promptSession = async () => {
+      throw new Error('transient reassign prompt error')
+    }
+    const failedReassign = await env.services.tasks.dispatchTasks(
+      { requirementId: req.id, taskIds: ['T-21'], autoPrompt: true, reassign: true },
+    )
+    env.dsh.promptSession = origPrompt
+    expect(failedReassign.failed).toHaveLength(1)
+    const t21AfterRollback = (await env.services.tasks.listTasks({ requirementId: req.id }))
+      .tasks.find(t => t.id === 'T-21')!
+    expect(t21AfterRollback.dispatch).toEqual(t21InitialDispatch)
+
+    // UI reassign (no callerSessionId) succeeds and clears old dispatch metadata.
+    const uiReassign = await env.services.tasks.dispatchTasks({
+      requirementId: req.id,
+      taskIds: ['T-21'],
+      autoPrompt: true,
+      reassign: true,
+    })
+    expect(uiReassign.dispatched).toHaveLength(1)
+    const t21AfterUiReassign = (await env.services.tasks.listTasks({ requirementId: req.id }))
+      .tasks.find(t => t.id === 'T-21')!
+    expect(t21AfterUiReassign.dispatch).toBeUndefined()
+    expect(d21.dispatched).toHaveLength(1)
+
+    // Session reassign overwrites with new batchId.
+    const sessReassign = await env.services.tasks.dispatchTasks(
+      { requirementId: req.id, taskIds: ['T-21'], autoPrompt: true, reassign: true },
+      { callerSessionId: coord.sessionId },
+    )
+    expect(sessReassign.dispatched).toHaveLength(1)
+    const t21AfterSessReassign = (await env.services.tasks.listTasks({ requirementId: req.id }))
+      .tasks.find(t => t.id === 'T-21')!
+    expect(t21AfterSessReassign.dispatch?.bySessionId).toBe(coord.sessionId)
+    expect(t21AfterSessReassign.dispatch?.batchId).not.toBe(t21InitialDispatch?.batchId)
+
+    // Reopening a done task back to pending clears old dispatch metadata.
+    const d22 = await env.services.tasks.dispatchTasks(
+      { requirementId: req.id, taskIds: ['T-22'], autoPrompt: true },
+      { callerSessionId: coord.sessionId },
+    )
+    const h22 = await env.services.tasks.handoffTask(
+      { requirementId: req.id, taskId: 'T-22', status: 'done', summary: 'Done 22' },
+      { callerSessionId: d22.dispatched[0]!.sessionId },
+    )
+    expect(h22.task.dispatch).toBeDefined()
+    const reopened = await env.services.tasks.upsertTasks({
+      requirementId: req.id,
+      items: [{ id: 'T-22', expectedRevision: h22.task.revision, status: 'pending' }],
+    })
+    expect(reopened.changedTasks[0]?.dispatch).toBeUndefined()
   })
 })

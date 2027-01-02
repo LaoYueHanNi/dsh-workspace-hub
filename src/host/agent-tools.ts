@@ -992,7 +992,7 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
     name: 'task_dispatch',
     host: 'independent',
     description:
-      'Dispatch one or more ready tasks by opening dedicated sessions, claiming each task (`in_progress` + `ownerSessionId`), and sending task instructions. Use this in coordinator sessions instead of `session_create` so task progress and ownership stay synchronized.',
+      'Dispatch one or more ready tasks by opening dedicated sessions, claiming each task (`in_progress` + `ownerSessionId`), and sending task instructions. Tasks dispatched with `autoPrompt` automatically report progress back to the calling session when the batch finishes, unlocks downstream tasks, or becomes blocked. Use this in coordinator sessions instead of `session_create` so task progress and ownership stay synchronized.',
     parameters: {
       type: 'object',
       properties: {
@@ -1049,13 +1049,16 @@ export function createAgentTools(services: HubRuntimeServices): ToolDefinition[]
           throw createHubError('bad-request', 'taskIds must be a non-empty array')
         }
 
-        const result = await services.tasks.dispatchTasks({
-          requirementId,
-          taskIds: args.taskIds,
-          autoPrompt: args.autoPrompt ?? true,
-          ...(args.customPromptPrefix !== undefined ? { customPromptPrefix: args.customPromptPrefix } : {}),
-          ...(args.reassign !== undefined ? { reassign: args.reassign } : {}),
-        })
+        const result = await services.tasks.dispatchTasks(
+          {
+            requirementId,
+            taskIds: args.taskIds,
+            autoPrompt: args.autoPrompt ?? true,
+            ...(args.customPromptPrefix !== undefined ? { customPromptPrefix: args.customPromptPrefix } : {}),
+            ...(args.reassign !== undefined ? { reassign: args.reassign } : {}),
+          },
+          inferred.callerSessionId !== undefined ? { callerSessionId: inferred.callerSessionId } : undefined,
+        )
 
         return {
           requirementId,

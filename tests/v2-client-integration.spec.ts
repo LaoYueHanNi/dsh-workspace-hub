@@ -21,6 +21,7 @@ import { createHubRuntimeServices } from '../src/host/services/hub-runtime.ts'
 import { RegistryStore } from '../src/host/storage/registry-store.ts'
 import { TaskStore } from '../src/host/storage/task-store.ts'
 import { normalizePath } from '../src/shared/naming.ts'
+import { buildSessionTree, partitionRequirementSessionRoots } from '../src/shared/session-tree.ts'
 import {
   EVENTS_PATH,
   type GitWorktreeBridgeService,
@@ -617,6 +618,8 @@ describe('V2 end-to-end smoke flow (real persistence + RPC + SSE + Agent tools +
       expect(clientStore.getSnapshot().snapshot?.sessionRuntime[t1SessionId]?.active).toBe(false)
 
       // 4. Complete T-1 & T-2 via Agent tool `task_handoff` -> unlocks downstream T-3!
+      //    Because T-1 & T-2 were dispatched via UI RPC `task.dispatch` (no callerSessionId),
+      //    no parent callback notification is emitted.
       const tools = new Map(createAgentTools(services).map(t => [t.name, t]))
       const handoff1 = await tools.get('task_handoff')!.execute(
         {
@@ -626,8 +629,9 @@ describe('V2 end-to-end smoke flow (real persistence + RPC + SSE + Agent tools +
           completedCriteriaIndices: [0],
         },
         { agent: { session: { id: t1SessionId } } } as never,
-      ) as { newlyReadyTasks: Array<{ id: string }> }
+      ) as { newlyReadyTasks: Array<{ id: string }>; parentNotification?: unknown }
       expect(handoff1.newlyReadyTasks).toEqual([])
+      expect(handoff1.parentNotification).toBeUndefined()
 
       const handoff2 = await tools.get('task_handoff')!.execute(
         {
@@ -635,8 +639,10 @@ describe('V2 end-to-end smoke flow (real persistence + RPC + SSE + Agent tools +
           summary: 'API stream complete',
         },
         { agent: { session: { id: t2SessionId } } } as never,
-      ) as { newlyReadyTasks: Array<{ id: string }> }
+      ) as { newlyReadyTasks: Array<{ id: string }>; parentNotification?: unknown }
       expect(handoff2.newlyReadyTasks.map(t => t.id)).toEqual(['T-3'])
+      expect(handoff2.parentNotification).toBeUndefined()
+      expect(fakeDsh.promptRequests).toHaveLength(2)
 
       // 5. Track workspaceChanges on t1SessionId and verify requirement.inspectChanges aggregates Git + changes.
       dsh.trackWorkspaceChangesEvent(t1SessionId, 7, 1)
@@ -703,6 +709,139 @@ describe('V2 end-to-end smoke flow (real persistence + RPC + SSE + Agent tools +
       expect(receivedEvents.some(e => e.kind === 'archive.changed')).toBe(true)
     } finally {
       sseAbort.abort()
+      stopClientStore()
+      disposeBridge()
+    }
+  })
+
+  it('keeps session-dispatched task & project-focus sessions in SessionSection right column without parentSessionId and delivers wave callback end-to-end', async () => {
+    const root = await makeTempDir()
+    const storeDir = join(root, 'hub-store-cb')
+    const panelRoot = join(root, 'panel-cb')
+    const repoApi = join(root, 'repos', 'api')
+    await mkdir(repoApi, { recursive: true })
+
+    const fakeDsh = createFakeDshV2({ enablePromptDispatch: true })
+    const registry = new RegistryStore(storeDir)
+    await registry.load()
+    const taskStore = new TaskStore()
+    const agentsMd = new AgentsMdSync()
+    const artifacts = new ArtifactsService()
+    const eventBus = new HubEventBus()
+
+    const { services, sessionBridge } = createHubRuntimeServices({
+      ctx: fakeDsh.ctx,
+      registry,
+      taskStore,
+      agentsMd,
+      artifacts,
+      eventBus,
+      getCommandsAvailable: () => false,
+    })
+    const disposeBridge = sessionBridge.install()
+
+    const rpcInvoker = async <A extends HubRpcAction>(
+      action: A,
+      payload?: HubRpcPayloadMap[A],
+    ): Promise<HubRpcResultMap[A]> => {
+      const res = await handleRpcRequest(payload !== undefined ? { action, payload } : { action }, services)
+      if (!res.body.ok) {
+        throw new Error(`${res.body.error.code}: ${res.body.error.message}`)
+      }
+      return res.body.data as HubRpcResultMap[A]
+    }
+
+    const clientStore = new HubClientStore({
+      rpc: rpcInvoker,
+      subscribe: (opts) => {
+        opts.onConnectionChange?.('open')
+        return eventBus.subscribe(ev => opts.onEvent(ev))
+      },
+    })
+    const stopClientStore = clientStore.start()
+    await clientStore.refresh()
+
+    try {
+      const { panel } = await rpcInvoker('panel.create', {
+        name: 'Callback Panel',
+        panelRoot,
+        projects: [{ id: 'proj_api', name: 'api', path: repoApi }],
+      })
+      const created = await rpcInvoker('requirement.create', {
+        panelId: panel.id,
+        title: 'Wave E2E',
+        status: 'in_progress',
+        projectIds: ['proj_api'],
+        initialTasks: [
+          { title: 'Project API task', projectId: 'proj_api' },
+          { title: 'Cross-cutting docs task' },
+        ],
+      })
+      const reqId = created.requirement.id
+
+      const coordCreated = await rpcInvoker('session.create', { requirementId: reqId })
+      const coordSid = coordCreated.sessionId
+      fakeDsh.blankSessions.delete(coordSid)
+
+      const tools = new Map(createAgentTools(services).map(t => [t.name, t]))
+      const toolDispatch = await tools.get('task_dispatch')!.execute(
+        { taskIds: ['T-1', 'T-2'] },
+        { agent: { session: { id: coordSid } } } as never,
+      ) as { dispatched: Array<{ taskId: string; sessionId: string; role: string }> }
+      expect(toolDispatch.dispatched).toHaveLength(2)
+
+      const t1Sid = toolDispatch.dispatched.find(d => d.taskId === 'T-1')!.sessionId
+      const t2Sid = toolDispatch.dispatched.find(d => d.taskId === 'T-2')!.sessionId
+
+      // Neither dispatched session writes parentSessionId; both record dispatchedBySessionId.
+      const snapReg = registry.getSnapshot()
+      expect(snapReg.sessions[t1Sid]).toMatchObject({
+        role: 'project-focus',
+        dispatchedBySessionId: coordSid,
+      })
+      expect(snapReg.sessions[t1Sid]?.parentSessionId).toBeUndefined()
+      expect(snapReg.sessions[t2Sid]).toMatchObject({
+        role: 'task',
+        dispatchedBySessionId: coordSid,
+      })
+      expect(snapReg.sessions[t2Sid]?.parentSessionId).toBeUndefined()
+
+      // SessionSection left/right partition keeps coordinator pure on the left and both dispatched sessions on the right.
+      await clientStore.refresh()
+      const clientSnap = clientStore.getSnapshot().snapshot!
+      const reqSessions = Object.values(clientSnap.sessions).filter(
+        s => s.scope === 'requirement' && s.requirementId === reqId,
+      )
+      const roots = buildSessionTree(reqSessions, {
+        runtimeMap: clientSnap.sessionRuntime,
+        includeBlank: false,
+      })
+      const { coordinators, others } = partitionRequirementSessionRoots(roots)
+      expect(coordinators.map(n => n.record.sessionId)).toEqual([coordSid])
+      expect(coordinators[0]!.children).toEqual([])
+      expect(others.map(n => n.record.sessionId).sort()).toEqual([t1Sid, t2Sid].sort())
+
+      // Handoff T-1 defers; handoff T-2 delivers a single aggregated callback to coordinator.
+      const h1 = await tools.get('task_handoff')!.execute(
+        { status: 'done', summary: 'API ready', verification: 'pnpm test ok' },
+        { agent: { session: { id: t1Sid } } } as never,
+      ) as { parentNotification?: { sessionId: string; status: string } }
+      expect(h1.parentNotification).toEqual({ sessionId: coordSid, status: 'deferred' })
+
+      const h2 = await tools.get('task_handoff')!.execute(
+        { status: 'done', summary: 'Docs ready', artifacts: ['README.md'] },
+        { agent: { session: { id: t2Sid } } } as never,
+      ) as { parentNotification?: { sessionId: string; status: string } }
+      expect(h2.parentNotification).toEqual({ sessionId: coordSid, status: 'sent' })
+
+      const coordCallbacks = fakeDsh.promptRequests.filter(p => p.sessionId === coordSid)
+      expect(coordCallbacks).toHaveLength(1)
+      expect(coordCallbacks[0]!.mode).toBe('queue')
+      expect(coordCallbacks[0]!.text).toContain('[Workspace Hub · 派发任务进度回报]')
+      expect(coordCallbacks[0]!.text).toContain('API ready')
+      expect(coordCallbacks[0]!.text).toContain('Docs ready')
+      expect(coordCallbacks[0]!.text).toContain('README.md')
+    } finally {
       stopClientStore()
       disposeBridge()
     }

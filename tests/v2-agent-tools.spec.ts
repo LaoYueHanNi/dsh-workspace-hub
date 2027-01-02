@@ -577,12 +577,15 @@ function createInMemoryRuntime(): {
           summary: computeTaskSummary(viewsAfter),
         }
       },
-      dispatchTasks: async (input: {
-        requirementId: string
-        taskIds: string[]
-        autoPrompt: boolean
-        reassign?: boolean
-      }) => {
+      dispatchTasks: async (
+        input: {
+          requirementId: string
+          taskIds: string[]
+          autoPrompt: boolean
+          reassign?: boolean
+        },
+        options?: { callerSessionId?: string },
+      ) => {
         const current = [...(tasksByReq.get(input.requirementId) ?? [])]
         const views = computeTaskViews(current)
         const dispatched: Array<{
@@ -611,6 +614,15 @@ function createInMemoryRuntime(): {
             status: 'in_progress',
             ownerSessionId: sid,
             sessionIds: [...current[idx]!.sessionIds, sid],
+            ...(options?.callerSessionId !== undefined && input.autoPrompt
+              ? {
+                  dispatch: {
+                    batchId: 'batch_test',
+                    bySessionId: options.callerSessionId,
+                    dispatchedAt: 360,
+                  },
+                }
+              : {}),
             updatedAt: 360,
           }
           dispatched.push({
@@ -625,6 +637,9 @@ function createInMemoryRuntime(): {
               requirementId: input.requirementId,
               role: 'project-focus',
               taskId,
+              ...(options?.callerSessionId !== undefined && input.autoPrompt
+                ? { dispatchedBySessionId: options.callerSessionId }
+                : {}),
               source: 'task-dispatch',
               boundAt: 360,
             },
@@ -1079,5 +1094,51 @@ describe('V2 agent-tools: 9 host-independent tools', () => {
     expect(dispatched.failed).toEqual([
       expect.objectContaining({ taskId: 'T-1', code: 'task-not-ready' }),
     ])
+  })
+
+  it('passes callerSessionId from task_dispatch to TaskService.dispatchTasks and surfaces parentNotification from task_handoff', async () => {
+    const { services, state } = createInMemoryRuntime()
+    const capturedOptions: Array<{ callerSessionId?: string } | undefined> = []
+    const origDispatch = services.tasks.dispatchTasks
+    services.tasks.dispatchTasks = async (input, options) => {
+      capturedOptions.push(options)
+      return origDispatch(input, options)
+    }
+    const origHandoff = services.tasks.handoffTask
+    services.tasks.handoffTask = async (input, options) => {
+      const res = await origHandoff(input, options)
+      return {
+        ...res,
+        parentNotification: { sessionId: 's_coord', status: 'sent' as const },
+      }
+    }
+
+    const tools = new Map(createAgentTools(services).map(t => [t.name, t]))
+
+    // Mark T-1 done first so T-2 becomes ready.
+    const handoffRes = await tools.get('task_handoff')!.execute(
+      { status: 'done', summary: 'Finished T-1' },
+      { agent: { session: { id: 's_worker' } } } as never,
+    ) as { parentNotification?: { sessionId: string; status: string } }
+    expect(handoffRes.parentNotification).toEqual({ sessionId: 's_coord', status: 'sent' })
+
+    // Dispatch from s_coord forwards callerSessionId.
+    await tools.get('task_dispatch')!.execute(
+      { taskIds: ['T-2'] },
+      { agent: { session: { id: 's_coord' } } } as never,
+    )
+    expect(capturedOptions).toEqual([{ callerSessionId: 's_coord' }])
+    expect(state.tasksByReq.get('req_1')?.find(t => t.id === 'T-2')?.dispatch).toEqual({
+      batchId: 'batch_test',
+      bySessionId: 's_coord',
+      dispatchedAt: 360,
+    })
+
+    // Dispatch without calling session omits callerSessionId.
+    await tools.get('task_dispatch')!.execute(
+      { requirementId: 'req_1', taskIds: ['T-2'] },
+      {} as never,
+    )
+    expect(capturedOptions[1]).toBeUndefined()
   })
 })

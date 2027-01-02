@@ -12,6 +12,9 @@ Workspace Hub V2 落地后，人和 Agent 派发任务走了两条不对称的�
 
 ## Decision
 
+> [!NOTE]
+> 本决策中的会话派发回程闭环机制已于 2027-01-02 由 [DR: 会话派发任务的波次回传与父会话闭环](../implemented/2027-01-02-task-dispatch-wave-callback.md) 补充扩展：`task_dispatch` 在携带 `callerSessionId` 且 `autoPrompt: true` 时记录批次派发元数据，子任务 `task_handoff` 在批次收齐、解锁下游任务或卡住时自动汇总回传给发起派发的父会话。
+
 统一人类 UI 与 Agent 的任务认领与派发路径，并将 Agent 工具数从 7 个扩展到 9 个：
 
 1. **统一核心原语（`src/host/services/task-service.ts`）**：

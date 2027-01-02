@@ -679,6 +679,11 @@ export class RegistryStore implements RegistryStoreLike {
           if (trimmed !== '') merged.parentSessionId = trimmed
         }
 
+        if (existing.dispatchedBySessionId === undefined && input.dispatchedBySessionId !== undefined) {
+          const trimmed = input.dispatchedBySessionId.trim()
+          if (trimmed !== '') merged.dispatchedBySessionId = trimmed
+        }
+
         if (input.workspaceId !== undefined) {
           const trimmed = input.workspaceId.trim()
           if (trimmed !== '') merged.workspaceId = trimmed
@@ -692,6 +697,7 @@ export class RegistryStore implements RegistryStoreLike {
       const cleanProjectId = typeof input.projectId === 'string' ? input.projectId.trim() : undefined
       const cleanTaskId = typeof input.taskId === 'string' ? input.taskId.trim() : undefined
       const cleanParentId = input.parentSessionId?.trim()
+      const cleanDispatchedById = input.dispatchedBySessionId?.trim()
       const cleanWorkspaceId = input.workspaceId?.trim()
 
       const record: ManagedSessionRecord = {
@@ -703,6 +709,9 @@ export class RegistryStore implements RegistryStoreLike {
         ...(cleanProjectId !== undefined && cleanProjectId !== '' ? { projectId: cleanProjectId } : {}),
         ...(cleanTaskId !== undefined && cleanTaskId !== '' ? { taskId: cleanTaskId } : {}),
         ...(cleanParentId !== undefined && cleanParentId !== '' ? { parentSessionId: cleanParentId } : {}),
+        ...(cleanDispatchedById !== undefined && cleanDispatchedById !== ''
+          ? { dispatchedBySessionId: cleanDispatchedById }
+          : {}),
         source: input.source,
         ...(cleanWorkspaceId !== undefined && cleanWorkspaceId !== '' ? { workspaceId: cleanWorkspaceId } : {}),
         boundAt: input.boundAt ?? now,
@@ -746,6 +755,14 @@ export class RegistryStore implements RegistryStoreLike {
         const trimmed = patch.parentSessionId.trim()
         if (trimmed === '') delete existing.parentSessionId
         else existing.parentSessionId = trimmed
+      }
+
+      if (patch.dispatchedBySessionId === null) {
+        delete existing.dispatchedBySessionId
+      } else if (patch.dispatchedBySessionId !== undefined) {
+        const trimmed = patch.dispatchedBySessionId.trim()
+        if (trimmed === '') delete existing.dispatchedBySessionId
+        else existing.dispatchedBySessionId = trimmed
       }
 
       if (patch.workspaceId === null) {
