@@ -7,18 +7,73 @@ import type {
 } from './contracts.ts'
 import { isHubDomainError } from './errors.ts'
 import { normalizeManagedSessionRole } from '../shared/session-tree.ts'
-import type { WorkTaskView } from '../shared/types.ts'
+import type {
+  HubErrorCode,
+  ManagedSessionRole,
+  PriorityLevel,
+  RequirementStatus,
+  WorkTaskStatus,
+  WorkTaskView,
+} from '../shared/types.ts'
+
+const REQ_STATUS_LABELS: Readonly<Record<RequirementStatus, string>> = {
+  triage: '待整理',
+  shaping: '方案中',
+  in_progress: '开发中',
+  in_review: '验收中',
+  completed: '已完成',
+  canceled: '已取消',
+}
+
+const PRIORITY_LABELS: Readonly<Record<PriorityLevel, string>> = {
+  urgent: '紧急',
+  high: '高',
+  medium: '中',
+  low: '低',
+}
+
+const TASK_STATUS_LABELS: Readonly<Record<WorkTaskStatus, string>> = {
+  pending: '未开始',
+  in_progress: '进行中',
+  done: '已完成',
+  canceled: '已取消',
+}
+
+const SESSION_ROLE_LABELS: Readonly<Record<ManagedSessionRole, string>> = {
+  discussion: '讨论',
+  coordinator: '统筹',
+  'project-focus': '项目',
+  task: '任务',
+  derived: '子会话',
+}
+
+const COMMAND_ERROR_LABELS: Readonly<Record<HubErrorCode, string>> = {
+  'bad-request': '参数有误，请检查输入格式。',
+  'not-found': '找不到目标对象，请确认 ID 是否正确。',
+  'session-ownership-conflict': '该会话已绑定到其他需求或讨论，请先解绑。',
+  'task-revision-conflict': '任务版本已更新，请重新查看后再试。',
+  'task-cycle-detected': '任务依赖存在循环或引用了不存在的任务。',
+  'task-not-ready': '该任务的前置依赖尚未完成，暂时不能开始。',
+  'task-already-claimed': '该任务已被其他会话认领。',
+  'requirement-invalid-transition': '当前需求阶段不允许此状态流转。',
+  'requirement-dir-unavailable': '找不到需求目录，任务暂时无法读写。',
+  'worktree-branch-conflict': '分支已被占用，请更换分支名。',
+  'worktree-dirty': '存在未提交的改动或冲突，无法清理 Worktree。',
+  'worktree-service-unavailable': '需要安装并启用 dsh-git-worktree 插件才能使用 Worktree。',
+  'prompt-dispatch-unavailable': '当前 DSH 版本不支持自动发送指令。',
+  'internal-error': '操作失败，请稍后重试。',
+}
 
 function formatCommandError(error: unknown): DshCommandResultLike {
   if (isHubDomainError(error)) {
     return {
       kind: 'error',
-      text: `[${error.code}] ${error.message}`,
+      text: COMMAND_ERROR_LABELS[error.code] ?? '操作失败，请稍后重试。',
     }
   }
   return {
     kind: 'error',
-    text: error instanceof Error ? error.message : String(error),
+    text: '操作失败，请稍后重试。',
   }
 }
 
@@ -67,7 +122,7 @@ export async function handleHubCommand(
     if (sessionId === undefined) {
       return {
         kind: 'success',
-        text: '当前会话尚未绑定到 Workspace Hub 产品面板或需求。请在 Workspace Hub 工作台创建或绑定会话后再运行 `/hub`。',
+        text: '当前会话尚未绑定到项目面板或需求。请在项目面板中创建或绑定会话后再运行 `/hub`。',
       }
     }
 
@@ -76,7 +131,7 @@ export async function handleHubCommand(
     if (record === undefined) {
       return {
         kind: 'success',
-        text: '当前会话尚未绑定到 Workspace Hub 产品面板或需求。请在 Workspace Hub 工作台创建或绑定会话后再运行 `/hub`。',
+        text: '当前会话尚未绑定到项目面板或需求。请在项目面板中创建或绑定会话后再运行 `/hub`。',
       }
     }
 
@@ -99,7 +154,7 @@ export async function handleHubCommand(
       const collisions = snap.repoCollisions.filter(c => c.requirementIds.some(id => panelReqIds.has(id)))
 
       const lines: string[] = [
-        `## Workspace Hub · 面板「${panel.name}」`,
+        `## 项目面板 · 面板「${panel.name}」`,
         `- 面板目录：${panel.panelRoot}`,
         `- 项目：${panel.projects.length} 个｜同时开发：${inProgressCount}${panel.wipLimit > 0 ? `/${panel.wipLimit}` : '（无上限）'}`,
       ]
@@ -120,7 +175,7 @@ export async function handleHubCommand(
           const taskBadge = summary !== undefined && summary.total > 0
             ? `｜任务 ${summary.done}/${summary.total}（可开始 ${summary.ready}）`
             : ''
-          lines.push(`- [${req.status}] ${req.title} (${req.id})${taskBadge}`)
+          lines.push(`- [${REQ_STATUS_LABELS[req.status]}] ${req.title} (${req.id})${taskBadge}`)
         }
       }
 
@@ -145,10 +200,11 @@ export async function handleHubCommand(
       reqProjectNameById.set(proj.projectId, proj.nameSnapshot)
     }
 
+    const roleLabel = SESSION_ROLE_LABELS[normalizeManagedSessionRole(record)]
     const lines: string[] = [
-      `## Workspace Hub · 需求「${req.title}」(${req.id})`,
-      `- 所属面板：${panel.name}｜阶段：${req.status}${req.priority !== undefined ? `｜优先级：${req.priority}` : ''}`,
-      `- 会话角色：${normalizeManagedSessionRole(record)}${record.taskId !== undefined ? `｜绑定任务：${record.taskId}` : ''}`,
+      `## 项目面板 · 需求「${req.title}」(${req.id})`,
+      `- 所属面板：${panel.name}｜阶段：${REQ_STATUS_LABELS[req.status]}${req.priority !== undefined ? `｜优先级：${PRIORITY_LABELS[req.priority]}` : ''}`,
+      `- 会话角色：${roleLabel}${record.taskId !== undefined ? `｜绑定任务：${record.taskId}` : ''}`,
       `- 公共产物目录：${req.dirPath}`,
     ]
 
@@ -212,7 +268,7 @@ export async function handleTaskCommand(
     if (record === undefined || record.scope !== 'requirement' || record.requirementId === undefined) {
       return {
         kind: 'error',
-        text: '当前会话未绑定到任何 Workspace Hub 需求，无法执行 `/task` 命令。',
+        text: '当前会话未绑定到任何项目面板需求，无法执行 `/task` 命令。',
       }
     }
 
@@ -289,7 +345,7 @@ export async function handleTaskCommand(
           text: '用法错误：请指定任务 ID，例如 `/task done T-1 完成接口联调`。',
         }
       }
-      const summaryText = match?.[2]?.trim() || 'Completed via /task done command'
+      const summaryText = match?.[2]?.trim() || '通过 /task done 命令标记完成'
 
       const result = await services.tasks.handoffTask(
         {
@@ -342,7 +398,7 @@ export async function handleTaskCommand(
         ?? result.tasks[result.tasks.length - 1]
 
       const detail = created !== undefined
-        ? `${created.id} — ${created.title}${created.ready ? '（可开始）' : `（${created.status}）`}`
+        ? `${created.id} — ${created.title}${created.ready ? '（可开始）' : `（${TASK_STATUS_LABELS[created.status]}）`}`
         : title
 
       return {
@@ -354,7 +410,7 @@ export async function handleTaskCommand(
     const unknownSub = raw.split(/\s+/)[0] ?? raw
     return {
       kind: 'error',
-      text: `不支持的 /task 子命令 "${unknownSub}"。可用用法：/task ready | /task done <id> [summary] | /task add <title>`,
+      text: `不支持的 /task 子命令 "${unknownSub}"。可用用法：/task ready [项目] | /task done <任务ID> [说明] | /task add <标题>`,
     }
   } catch (error: unknown) {
     return formatCommandError(error)
@@ -402,14 +458,14 @@ export function registerSlashCommands(
 
     const disposeHub = commands.register({
       name: 'hub',
-      description: 'Inspect the current Workspace Hub requirement or panel overview, repo collisions, and ready tasks.',
+      description: '查看当前工作台面板或需求概览、仓库冲突与可开始任务',
       handler: invocation => handleHubCommand(invocation, services),
     })
 
     const disposeTask = commands.register({
       name: 'task',
-      description: 'Manage Workspace Hub tasks for the current requirement.',
-      input: { hint: 'ready | done <id> [summary] | add <title>' },
+      description: '管理当前需求的任务清单（查看、完成、新增）',
+      input: { hint: 'ready [项目] | done <任务ID> [说明] | add <标题>' },
       handler: invocation => handleTaskCommand(invocation, services),
     })
 

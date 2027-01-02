@@ -42,7 +42,10 @@ export function DirectoryBrowseModal({
   const [filterText, setFilterText] = useState('')
   const [showHidden, setShowHidden] = useState(false)
   const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<{
+    key: 'dirPicker.loadError' | 'dirPicker.createError'
+    detail?: string
+  } | null>(null)
 
   const [creatingFolder, setCreatingFolder] = useState(false)
   const [newFolderName, setNewFolderName] = useState('')
@@ -64,7 +67,11 @@ export function DirectoryBrowseModal({
       setFilterText('')
     } catch (err: unknown) {
       if (controller.signal.aborted) return
-      setError(err instanceof Error ? err.message : String(err))
+      const detail = err instanceof Error ? err.message : String(err)
+      setError({
+        key: 'dirPicker.loadError',
+        ...(detail.trim() !== '' ? { detail } : {}),
+      })
     } finally {
       if (!controller.signal.aborted) {
         setLoading(false)
@@ -117,7 +124,11 @@ export function DirectoryBrowseModal({
       setCreatingFolder(false)
       await loadPath(createdPath)
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : String(err))
+      const detail = err instanceof Error ? err.message : String(err)
+      setError({
+        key: 'dirPicker.createError',
+        ...(detail.trim() !== '' ? { detail } : {}),
+      })
     } finally {
       setCreatingBusy(false)
     }
@@ -152,8 +163,8 @@ export function DirectoryBrowseModal({
 
         <div className={modalCss.body}>
           {error !== null && (
-            <div className={`${baseCss.banner} ${baseCss.bannerError}`} role="alert">
-              <span>{error}</span>
+            <div className={`${baseCss.banner} ${baseCss.bannerError}`} role="alert" title={error.detail}>
+              <span>{t(error.key)}</span>
             </div>
           )}
 

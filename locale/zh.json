@@ -318,6 +318,8 @@
   "dirPicker.empty": "当前目录下没有子文件夹",
   "dirPicker.selectCurrent": "选择当前目录",
   "dirPicker.unavailable": "当前环境不支持弹窗选目录，请直接粘贴或输入完整路径。",
+  "dirPicker.loadError": "无法读取该目录，请检查路径是否存在或有访问权限。",
+  "dirPicker.createError": "新建文件夹失败，请检查名称是否有效或目录是否可写。",
   "topology.title": "仓库占用",
   "topology.modePanel": "仓库占用",
   "topology.filterActive": "只看：{name}",

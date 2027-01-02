@@ -347,6 +347,8 @@ export const zh = {
   'dirPicker.empty': '当前目录下没有子文件夹',
   'dirPicker.selectCurrent': '选择当前目录',
   'dirPicker.unavailable': '当前环境不支持弹窗选目录，请直接粘贴或输入完整路径。',
+  'dirPicker.loadError': '无法读取该目录，请检查路径是否存在或有访问权限。',
+  'dirPicker.createError': '新建文件夹失败，请检查名称是否有效或目录是否可写。',
 
   // Repo occupancy map
   'topology.title': '仓库占用',
@@ -772,6 +774,8 @@ export const en: Record<keyof typeof zh, string> = {
   'dirPicker.empty': 'No subfolders here',
   'dirPicker.selectCurrent': 'Select this folder',
   'dirPicker.unavailable': 'Directory picker is unavailable here; paste or type the full path instead.',
+  'dirPicker.loadError': 'Could not open this folder. Check that the path exists and is accessible.',
+  'dirPicker.createError': 'Could not create the folder. Check that the name is valid and the folder is writable.',
 
   // Repo occupancy map
   'topology.title': 'Repo map',

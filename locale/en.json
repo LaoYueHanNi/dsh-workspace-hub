@@ -318,6 +318,8 @@
   "dirPicker.empty": "No subfolders here",
   "dirPicker.selectCurrent": "Select this folder",
   "dirPicker.unavailable": "Directory picker is unavailable here; paste or type the full path instead.",
+  "dirPicker.loadError": "Could not open this folder. Check that the path exists and is accessible.",
+  "dirPicker.createError": "Could not create the folder. Check that the name is valid and the folder is writable.",
   "topology.title": "Repo map",
   "topology.modePanel": "Repo map",
   "topology.filterActive": "Showing: {name}",

@@ -258,8 +258,10 @@ describe('V2 slash commands: /hub & /task', () => {
     // Bound to requirement.
     const reqRes = await handleHubCommand(createCommandInvocation('s_req'), services)
     expect(reqRes.kind).toBe('success')
-    expect(reqRes.text).toContain('Realtime Dashboard')
-    expect(reqRes.text).toContain('in_progress')
+    expect(reqRes.text).toContain('项目面板 · 需求「Realtime Dashboard」')
+    expect(reqRes.text).toContain('阶段：开发中')
+    expect(reqRes.text).toContain('优先级：高')
+    expect(reqRes.text).toContain('会话角色：项目')
     expect(reqRes.text).toContain('alpha-web')
     expect(reqRes.text).toContain('跨需求主仓碰撞告警')
     expect(reqRes.text).toContain('T-1')
@@ -268,7 +270,8 @@ describe('V2 slash commands: /hub & /task', () => {
     // Bound to panel discussion.
     const discRes = await handleHubCommand(createCommandInvocation('s_disc'), services)
     expect(discRes.kind).toBe('success')
-    expect(discRes.text).toContain('Alpha Suite')
+    expect(discRes.text).toContain('项目面板 · 面板「Alpha Suite」')
+    expect(discRes.text).toContain('[开发中] Realtime Dashboard')
     expect(discRes.text).toContain('同时开发：2/2')
     expect(discRes.text).toContain('仓库冲突')
 
@@ -317,7 +320,7 @@ describe('V2 slash commands: /hub & /task', () => {
 
     const missingTask = await handleTaskCommand(createCommandInvocation('s_req', 'done T-999'), services)
     expect(missingTask.kind).toBe('error')
-    expect(missingTask.text).toContain('not-found')
+    expect(missingTask.text).toContain('找不到目标对象')
 
     // Unbound session cannot run /task.
     const unboundTask = await handleTaskCommand(createCommandInvocation('s_unbound', 'ready'), services)
@@ -371,7 +374,9 @@ describe('V2 slash commands: /hub & /task', () => {
 
     const disposePresent = registerSlashCommands(ctxWithCommands, services, v => availabilityLog.push(v))
     expect(registered.map(c => c.name)).toEqual(['hub', 'task'])
-    expect(registered[1]?.input?.hint).toBe('ready | done <id> [summary] | add <title>')
+    expect(registered[0]?.description).toBe('查看当前工作台面板或需求概览、仓库冲突与可开始任务')
+    expect(registered[1]?.description).toBe('管理当前需求的任务清单（查看、完成、新增）')
+    expect(registered[1]?.input?.hint).toBe('ready [项目] | done <任务ID> [说明] | add <标题>')
     expect(availabilityLog).toEqual([true])
 
     disposePresent()

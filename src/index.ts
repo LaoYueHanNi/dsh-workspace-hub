@@ -63,7 +63,7 @@ export interface StoreDirOptions {
 /** Native Schemastery config schema required by DSH 0.4 plugin config validation. */
 export const Config = z.object({
   storeDir: z.string().description(
-    'Custom directory for Workspace Hub ledger storage (defaults to $DSH_HOME/workspace-hub).',
+    '自定义项目面板数据存储目录（默认为 $DSH_HOME/workspace-hub）',
   ),
 })
 
