@@ -108,8 +108,8 @@ describe('V2 Host Domain Services (Panel, Requirement, Task, Delivery, HubRuntim
     const repoApi = join(root, 'weather-api')
     const wtWeb = join(repoWeb, '.dsh', 'gitworktree', 'feat-alert')
     const wtApi = join(repoApi, '.dsh', 'gitworktree', 'feat-alert')
-    await mkdir(repoWeb, { recursive: true })
-    await mkdir(repoApi, { recursive: true })
+    await mkdir(join(repoWeb, '.git'), { recursive: true })
+    await mkdir(join(repoApi, '.git'), { recursive: true })
     await mkdir(wtWeb, { recursive: true })
     await mkdir(wtApi, { recursive: true })
 
@@ -286,8 +286,8 @@ describe('V2 Host Domain Services (Panel, Requirement, Task, Delivery, HubRuntim
     const root = await makeTempDir()
     const repoWeb = join(root, 'web')
     const repoApi = join(root, 'api')
-    await mkdir(repoWeb, { recursive: true })
-    await mkdir(repoApi, { recursive: true })
+    await mkdir(join(repoWeb, '.git'), { recursive: true })
+    await mkdir(join(repoApi, '.git'), { recursive: true })
 
     const env = setupRuntime({ enablePromptDispatch: true })
     const { panel } = await env.services.panels.createPanel({

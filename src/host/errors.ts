@@ -12,6 +12,7 @@ export const HUB_ERROR_HTTP_STATUS: Readonly<Record<HubErrorCode, number>> = {
   'requirement-invalid-transition': 409,
   'requirement-dir-unavailable': 409,
   'worktree-branch-conflict': 409,
+  'worktree-dirty': 409,
   'worktree-service-unavailable': 503,
   'prompt-dispatch-unavailable': 503,
   'internal-error': 500,

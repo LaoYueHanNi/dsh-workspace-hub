@@ -110,6 +110,7 @@ export async function dispatchHubRpc(
         requireRequirement(services, req.payload.requirementId),
         req.payload.relativePath,
         req.payload.content,
+        req.payload.overwrite !== undefined ? { overwrite: req.payload.overwrite } : undefined,
       )
     case 'host.directories':
       return services.listHostDirectories()

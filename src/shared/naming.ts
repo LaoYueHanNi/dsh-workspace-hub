@@ -194,7 +194,8 @@ export function buildDefaultRequirementDirName(title: string, now: Date = new Da
   return `${formatLocalDate(now)}-${sanitizeDirSegment(title, 'req')}`
 }
 
-export function slugifyBranchName(title: string, prefix = 'feat/'): string {
+export function slugifyBranchName(title: string, prefix?: string): string {
+  const effectivePrefix = prefix ?? (/(?:修复|缺陷|故障|问题|bug|fix|hotfix)/i.test(title) ? 'fix/' : 'feat/')
   const ascii = title
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')
@@ -203,13 +204,31 @@ export function slugifyBranchName(title: string, prefix = 'feat/'): string {
     .replace(/^-+|-+$/g, '')
     .slice(0, 48)
     .replace(/-+$/g, '')
-  if (ascii !== '') return `${prefix}${ascii}`
+  if (ascii !== '') return `${effectivePrefix}${ascii}`
   const fallback = sanitizeDirSegment(title, 'requirement')
     .replace(/[^A-Za-z0-9._\u4e00-\u9fff-]+/g, '-')
     .replace(/-{2,}/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 32)
-  return `${prefix}${fallback || 'work'}`
+  return `${effectivePrefix}${fallback || 'work'}`
+}
+
+/**
+ * Truncate a path from the middle while preserving the trailing segments (repo/file name).
+ */
+export function formatPathCompact(input: string, maxChars = 34): string {
+  const normalized = normalizePath(input)
+  if (normalized.length <= maxChars) return normalized
+  const parts = normalized.split('/').filter(Boolean)
+  if (parts.length >= 2) {
+    const tail2 = `…/${parts.slice(-2).join('/')}`
+    if (tail2.length <= maxChars) return tail2
+  }
+  const tail1 = parts.length >= 1 ? `…/${parts[parts.length - 1]}` : normalized
+  if (tail1.length <= maxChars) return tail1
+  const keepHead = Math.max(4, Math.floor((maxChars - 1) * 0.35))
+  const keepTail = Math.max(6, maxChars - 1 - keepHead)
+  return `${normalized.slice(0, keepHead)}…${normalized.slice(-keepTail)}`
 }
 
 export function pathBasename(input: string, platform: PathPlatform = detectPlatform(input)): string {
@@ -224,7 +243,11 @@ export function pathBasename(input: string, platform: PathPlatform = detectPlatf
  * Emits a warning whenever `>= 2` requirements concurrently mount the same normalized `repoPath`
  * without Worktree isolation.
  */
-export function computeRepoCollisions(requirements: readonly Requirement[]): RepoCollisionWarning[] {
+export function computeRepoCollisions(
+  requirements: readonly Requirement[],
+  options?: { nonGitRepoKeys?: ReadonlySet<string> },
+): RepoCollisionWarning[] {
+  const nonGitRepoKeys = options?.nonGitRepoKeys
   const byRepoKey = new Map<string, { repoPath: string; projectName: string; requirementIds: string[]; seenReqs: Set<string> }>()
 
   for (const req of requirements) {
@@ -236,6 +259,7 @@ export function computeRepoCollisions(requirements: readonly Requirement[]): Rep
       const normalizedRepo = normalizePath(project.repoPath)
       if (normalizedRepo === '') continue
       const key = pathCompareKey(normalizedRepo)
+      if (nonGitRepoKeys?.has(key) === true) continue
 
       let entry = byRepoKey.get(key)
       if (entry === undefined) {

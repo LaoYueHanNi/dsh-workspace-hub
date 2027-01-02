@@ -49,9 +49,9 @@ function getTaskVisualStyle(task: WorkTaskView, t: TranslateFn): TaskVisualStyle
   switch (task.status) {
     case 'pending':
       return {
-        stroke: 'var(--dsw-alias-border-l4, #8b949e)',
+        stroke: 'var(--dsw-alias-label-secondary, #8b949e)',
         fill: 'var(--dsw-alias-bg-layer-2, #ffffff)',
-        badgeBg: 'var(--dsw-alias-bg-module-platform, rgba(128,128,128,0.14))',
+        badgeBg: 'var(--dsw-alias-bg-module-platform, rgba(128,128,128,0.16))',
         badgeFg: 'var(--dsw-alias-label-secondary, #6e7781)',
         label: t('task.status.pending'),
       }
@@ -73,10 +73,10 @@ function getTaskVisualStyle(task: WorkTaskView, t: TranslateFn): TaskVisualStyle
       }
     case 'canceled':
       return {
-        stroke: 'var(--dsw-alias-border-l3, #9ca3af)',
-        fill: 'var(--dsw-alias-bg-layer-1, rgba(128,128,128,0.06))',
-        badgeBg: 'var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.1))',
-        badgeFg: 'var(--dsw-alias-label-tertiary, #8c959f)',
+        stroke: 'var(--dsw-alias-label-secondary, #9ca3af)',
+        fill: 'var(--dsw-alias-bg-layer-1, rgba(128,128,128,0.08))',
+        badgeBg: 'var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.14))',
+        badgeFg: 'var(--dsw-alias-label-secondary, #8c959f)',
         label: t('task.status.canceled'),
       }
   }
@@ -97,8 +97,25 @@ function liveStatusColor(status: SessionLiveStatusKind): string {
   }
 }
 
-function truncateText(text: string, maxChars: number): string {
-  return text.length > maxChars ? `${text.slice(0, maxChars - 1)}…` : text
+function estimateTextPx(text: string, fontSize: number): number {
+  let width = 0
+  for (const ch of text) {
+    width += ch.charCodeAt(0) > 127 ? fontSize * 1.02 : fontSize * 0.6
+  }
+  return width
+}
+
+function truncateByPx(text: string, maxPx: number, fontSize: number): string {
+  if (estimateTextPx(text, fontSize) <= maxPx) return text
+  let acc = estimateTextPx('…', fontSize)
+  let out = ''
+  for (const ch of text) {
+    const cw = ch.charCodeAt(0) > 127 ? fontSize * 1.02 : fontSize * 0.6
+    if (acc + cw > maxPx) break
+    out += ch
+    acc += cw
+  }
+  return `${out}…`
 }
 
 interface LiveTaskDagSvgProps {
@@ -203,7 +220,7 @@ function LiveTaskDagSvg({
     <svg width={layout.width} height={layout.height} style={{ display: 'block' }}>
       <defs>
         <marker id="wh-dag-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--dsw-alias-border-l4, #8b949e)" />
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--dsw-alias-label-secondary, #8b949e)" />
         </marker>
         <marker id="wh-dag-arrow-hl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
           <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--dsw-alias-state-business-primary, #2563eb)" />
@@ -230,9 +247,9 @@ function LiveTaskDagSvg({
             key={edge.id}
             d={d}
             fill="none"
-            stroke={isHl ? 'var(--dsw-alias-state-business-primary, #2563eb)' : 'var(--dsw-alias-border-l4, #8b949e)'}
-            strokeWidth={isHl ? 2.1 : 1.4}
-            opacity={isActive ? 0.92 : 0.18}
+            stroke={isHl ? 'var(--dsw-alias-state-business-primary, #2563eb)' : 'var(--dsw-alias-label-secondary, #8b949e)'}
+            strokeWidth={isHl ? 2.1 : 1.5}
+            opacity={isActive ? 0.92 : 0.2}
             markerEnd={isHl ? 'url(#wh-dag-arrow-hl)' : 'url(#wh-dag-arrow)'}
           />
         )
@@ -294,7 +311,7 @@ function LiveTaskDagSvg({
                 fontWeight={600}
                 fill={style.badgeFg}
               >
-                {truncateText(style.label, 8)}
+                {truncateByPx(style.label, 50, 9.5)}
               </text>
             </g>
 
@@ -306,7 +323,7 @@ function LiveTaskDagSvg({
               fontWeight={600}
               fill="var(--dsw-alias-label-primary, #1f2328)"
             >
-              {truncateText(task.title, 22)}
+              {truncateByPx(task.title, w - 24, 12.5)}
             </text>
 
             {/* Footer: project subtitle + optional quick session jump */}
@@ -316,12 +333,12 @@ function LiveTaskDagSvg({
               fontSize={10.5}
               fill="var(--dsw-alias-label-secondary, #6e7781)"
             >
-              {truncateText(projectLabel, hasSession ? 16 : 26)}
+              {truncateByPx(projectLabel, hasSession ? w - 94 : w - 24, 10.5)}
             </text>
 
             {hasSession && sessionStatus !== undefined && (
               <g
-                transform={`translate(${w - 66}, 47)`}
+                transform={`translate(${w - 78}, 47)`}
                 style={{ cursor: 'pointer' }}
                 onClick={(e) => {
                   e.stopPropagation()
@@ -330,7 +347,7 @@ function LiveTaskDagSvg({
               >
                 <title>{t('attention.jumpToSession')}</title>
                 <rect
-                  width={56}
+                  width={68}
                   height={18}
                   rx={9}
                   fill="var(--dsw-alias-bg-module-platform, rgba(128,128,128,0.14))"
@@ -345,7 +362,7 @@ function LiveTaskDagSvg({
                   fontWeight={500}
                   fill="var(--dsw-alias-label-primary, #1f2328)"
                 >
-                  {truncateText(t(`session.live.${sessionStatus}` as LocaleKey), 5)}
+                  {truncateByPx(t(`session.live.${sessionStatus}` as LocaleKey), 44, 9.5)}
                 </text>
               </g>
             )}
@@ -354,6 +371,16 @@ function LiveTaskDagSvg({
       })}
     </svg>
   )
+}
+
+function splitMermaidLabelLines(raw: string): string[] {
+  const parts = raw
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/\\n/g, '\n')
+    .split('\n')
+    .map(line => line.trim())
+    .filter(line => line !== '')
+  return parts.length > 0 ? parts.slice(0, 4) : [raw]
 }
 
 function FlowchartSvg({ parsed }: { parsed: ParsedFlowchart }) {
@@ -409,13 +436,22 @@ function FlowchartSvg({ parsed }: { parsed: ParsedFlowchart }) {
       layers.set(l, list)
     }
 
-    const nodeW = 160
-    const nodeH = 48
+    // Dynamically size nodes to fit multi-line labels (`<br/>`) cleanly without clipping.
+    const linesByNode = new Map<string, string[]>()
+    let nodeW = 176
+    let nodeH = 48
+    for (const node of parsed.nodes) {
+      const lines = splitMermaidLabelLines(node.label)
+      linesByNode.set(node.id, lines)
+      const longestPx = Math.max(...lines.map(l => estimateTextPx(truncateByPx(l, 260, 12), 12)))
+      nodeW = Math.max(nodeW, Math.min(296, Math.ceil(longestPx + 32)))
+      nodeH = Math.max(nodeH, 24 + lines.length * 18)
+    }
     const gapMain = 76
     const gapCross = 28
     const pad = 44
 
-    const pos = new Map<string, { x: number; y: number; w: number; h: number; node: FlowchartNode }>()
+    const pos = new Map<string, { x: number; y: number; w: number; h: number; node: FlowchartNode; lines: string[] }>()
     let maxX = 0
     let maxY = 0
 
@@ -424,7 +460,8 @@ function FlowchartSvg({ parsed }: { parsed: ParsedFlowchart }) {
       group.forEach((node, idx) => {
         const x = isHorizontal ? pad + l * (nodeW + gapMain) : pad + idx * (nodeW + gapCross)
         const y = isHorizontal ? pad + idx * (nodeH + gapCross) : pad + l * (nodeH + gapMain)
-        pos.set(node.id, { x, y, w: nodeW, h: nodeH, node })
+        const lines = linesByNode.get(node.id) ?? [node.label]
+        pos.set(node.id, { x, y, w: nodeW, h: nodeH, node, lines })
         if (x + nodeW > maxX) maxX = x + nodeW
         if (y + nodeH > maxY) maxY = y + nodeH
       })
@@ -521,36 +558,46 @@ function FlowchartSvg({ parsed }: { parsed: ParsedFlowchart }) {
             />
             {edge.label !== undefined && (
               <g transform={`translate(${midX}, ${midY})`}>
-                <rect
-                  x={-Math.min(72, edge.label.length * 4 + 8)}
-                  y={-10}
-                  width={Math.min(144, edge.label.length * 8 + 16)}
-                  height={20}
-                  rx={4}
-                  fill="var(--dsw-alias-bg-layer-2, #ffffff)"
-                  stroke="var(--dsw-alias-border-l3, rgba(128,128,128,0.25))"
-                />
-                <text
-                  x={0}
-                  y={3.5}
-                  textAnchor="middle"
-                  fontSize={10.5}
-                  fill="var(--dsw-alias-label-secondary, #57606a)"
-                >
-                  {truncateText(edge.label, 18)}
-                </text>
+                {(() => {
+                  const lbl = truncateByPx(edge.label, 140, 10.5)
+                  const boxW = Math.min(156, Math.ceil(estimateTextPx(lbl, 10.5) + 16))
+                  return (
+                    <>
+                      <rect
+                        x={-boxW / 2}
+                        y={-10}
+                        width={boxW}
+                        height={20}
+                        rx={4}
+                        fill="var(--dsw-alias-bg-layer-2, #ffffff)"
+                        stroke="var(--dsw-alias-border-l3, rgba(128,128,128,0.25))"
+                      />
+                      <text
+                        x={0}
+                        y={3.5}
+                        textAnchor="middle"
+                        fontSize={10.5}
+                        fill="var(--dsw-alias-label-secondary, #57606a)"
+                      >
+                        {lbl}
+                      </text>
+                    </>
+                  )
+                })()}
               </g>
             )}
           </g>
         )
       })}
 
-      {[...layout.pos.values()].map(({ x, y, w, h, node }) => {
-        const label = truncateText(node.label, 20)
+      {[...layout.pos.values()].map(({ x, y, w, h, node, lines }) => {
         const fill = 'var(--dsw-alias-bg-layer-2, #ffffff)'
         const stroke = 'var(--dsw-alias-state-business-primary, #2563eb)'
+        const lineHeight = 16
+        const firstLineY = h / 2 - ((lines.length - 1) * lineHeight) / 2 + 4
         return (
           <g key={node.id} transform={`translate(${x}, ${y})`}>
+            <title>{lines.join('\n')}</title>
             {node.shape === 'diamond' ? (
               <polygon
                 points={`${w / 2},0 ${w},${h / 2} ${w / 2},${h} 0,${h / 2}`}
@@ -572,13 +619,23 @@ function FlowchartSvg({ parsed }: { parsed: ParsedFlowchart }) {
             )}
             <text
               x={w / 2}
-              y={h / 2 + 4}
+              y={firstLineY}
               textAnchor="middle"
               fontSize={12}
               fontWeight={500}
               fill="var(--dsw-alias-label-primary, #1f2328)"
             >
-              {label}
+              {lines.map((line, idx) => (
+                <tspan
+                  key={idx}
+                  x={w / 2}
+                  dy={idx === 0 ? 0 : lineHeight}
+                  fontWeight={idx === 0 && lines.length > 1 ? 600 : 500}
+                  fontSize={idx === 0 ? 12 : 11}
+                >
+                  {truncateByPx(line, w - 24, idx === 0 ? 12 : 11)}
+                </tspan>
+              ))}
             </text>
           </g>
         )
@@ -594,7 +651,7 @@ function GanttSvg({ parsed }: { parsed: ParsedGantt }) {
   const totalDays = Math.max(1, parsed.maxDay - parsed.minDay)
   const dayW = Math.max(26, Math.min(54, Math.floor(640 / totalDays)))
   const chartW = totalDays * dayW
-  const width = leftColW + chartW + 48
+  const width = leftColW + chartW + 160
   const height = headerH + parsed.tasks.length * rowH + 36
 
   const ticks: Array<{ day: number; label: string; x: number }> = []
@@ -664,7 +721,7 @@ function GanttSvg({ parsed }: { parsed: ParsedGantt }) {
               {task.section}
             </text>
             <text x={14} y={y + 27} fontSize={12} fontWeight={500} fill="var(--dsw-alias-label-primary, #1f2328)">
-              {truncateText(task.label, 22)}
+              {truncateByPx(task.label, leftColW - 24, 12)}
             </text>
             {task.milestone ? (
               <g transform={`translate(${barX}, ${y + rowH / 2})`}>
@@ -877,6 +934,10 @@ export function PlanDiagramView({
             <span className={graphCss.legendItem}>
               <span className={graphCss.legendDot} style={{ background: 'var(--dsw-alias-state-business-primary, #2563eb)' }} />
               {t('task.status.in_progress')}
+            </span>
+            <span className={graphCss.legendItem}>
+              <span className={graphCss.legendDot} style={{ background: 'var(--dsw-alias-label-secondary, #8b949e)' }} />
+              {t('task.status.pending')}
             </span>
             <span className={graphCss.legendItem}>
               <span className={graphCss.legendDot} style={{ background: 'var(--dsw-alias-state-error-primary, #dc2626)' }} />

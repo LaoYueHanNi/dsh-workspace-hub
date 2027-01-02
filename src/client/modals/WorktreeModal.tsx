@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { slugifyBranchName } from '../../shared/naming.ts'
+import { formatPathCompact, slugifyBranchName } from '../../shared/naming.ts'
 import type { WorktreeInspectItem } from '../../shared/types.ts'
 import { hubApi } from '../api.ts'
 import { Checkbox } from '../components/Checkbox.tsx'
@@ -110,6 +110,7 @@ export function WorktreeModal({
   const hasDirtyOrOp = items.some(
     i => (i.uncommittedCount ?? 0) > 0 || i.inProgressOp !== undefined || i.conflicted === true,
   )
+  const cleanBlockedByDirty = mode === 'clean' && hasDirtyOrOp && !forceClean
 
   return (
     <div
@@ -193,10 +194,10 @@ export function WorktreeModal({
                           )}
                         </div>
                       </div>
-                      <div className={modalCss.itemSub}>{item.repoPath}</div>
+                      <div className={modalCss.itemSub} title={item.repoPath}>{formatPathCompact(item.repoPath, 54)}</div>
                       {item.isGitRepo && (
                         <div className={modalCss.inlineRow}>
-                          <span className={modalCss.fieldHint}>{t('worktree.baseBranch')}:</span>
+                          <span className={`${modalCss.fieldHint} ${modalCss.nowrapLabel}`}>{t('worktree.baseBranch')}:</span>
                           <select
                             className={`${baseCss.select} ${modalCss.baseBranchSelect}`}
                             value={baseBranches[item.projectId] ?? item.currentBranch ?? 'main'}
@@ -257,7 +258,7 @@ export function WorktreeModal({
                         )}
                       </div>
                     </div>
-                    <div className={modalCss.itemSub}>{item.worktreePath}</div>
+                    <div className={modalCss.itemSub} title={item.worktreePath}>{formatPathCompact(item.worktreePath, 54)}</div>
                   </div>
                 )
               })}
@@ -282,10 +283,17 @@ export function WorktreeModal({
               </label>
 
               {hasDirtyOrOp && (
-                <label className={baseCss.checkRow}>
-                  <Checkbox checked={forceClean} onChange={setForceClean} />
-                  <span className={modalCss.checkTitle}>{t('worktree.cleanForce')}</span>
-                </label>
+                <>
+                  <label className={baseCss.checkRow}>
+                    <Checkbox checked={forceClean} onChange={setForceClean} />
+                    <span className={modalCss.checkTitle}>{t('worktree.cleanForce')}</span>
+                  </label>
+                  {!forceClean && (
+                    <div className={`${baseCss.banner} ${baseCss.bannerWarn}`}>
+                      <span>{t('worktree.cleanDirtyBlockHint')}</span>
+                    </div>
+                  )}
+                </>
               )}
             </div>
           )}
@@ -304,7 +312,12 @@ export function WorktreeModal({
             <button
               type="button"
               className={`${baseCss.btn} ${mode === 'clean' ? baseCss.btnDanger : baseCss.btnPrimary}`}
-              disabled={submitting || loading || (mode === 'enable' && branchName.trim() === '')}
+              disabled={
+                submitting
+                || loading
+                || (mode === 'enable' && branchName.trim() === '')
+                || cleanBlockedByDirty
+              }
               onClick={() => void handleConfirm()}
             >
               {t('common.confirm')}

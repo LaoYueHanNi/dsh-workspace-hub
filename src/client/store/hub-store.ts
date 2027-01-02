@@ -8,11 +8,13 @@ import type {
   HubStateSnapshot,
   ManagedSessionRecord,
   RepoCollisionWarning,
+  Requirement,
   RequirementDeliverySummary,
   RequirementHealthReport,
   SessionRuntimeInfo,
   WorkTaskView,
 } from '../../shared/types.ts'
+import { resolveSessionDisplayTitle } from '../session-display.ts'
 import {
   callHubRpc,
   subscribeHubEvents,
@@ -55,6 +57,7 @@ export interface HubAttentionSummary {
   runningSessions: HubAttentionSessionItem[]
   unreadSessions: HubAttentionSessionItem[]
   repoCollisions: RepoCollisionWarning[]
+  unavailableRequirements: Requirement[]
 }
 
 export interface HubClientStoreState {
@@ -739,12 +742,17 @@ export class HubClientStore {
         runningSessions,
         unreadSessions,
         repoCollisions: [],
+        unavailableRequirements: [],
       }
     }
 
+    const panelReqs = panelId !== undefined
+      ? snapshot.requirements.filter(req => req.panelId === panelId)
+      : snapshot.requirements
     const panelReqIds = panelId !== undefined
-      ? new Set(snapshot.requirements.filter(req => req.panelId === panelId).map(req => req.id))
+      ? new Set(panelReqs.map(req => req.id))
       : undefined
+    const reqById = new Map(snapshot.requirements.map(req => [req.id, req]))
 
     for (const record of Object.values(snapshot.sessions)) {
       if (panelId !== undefined && record.panelId !== panelId) continue
@@ -756,9 +764,15 @@ export class HubClientStore {
       const status = this.getSessionLiveStatus(record.sessionId)
       if (status === 'idle') continue
 
+      const req = record.requirementId !== undefined ? reqById.get(record.requirementId) : undefined
       const item: HubAttentionSessionItem = {
         sessionId: record.sessionId,
-        title: runtime?.title ?? record.sessionId,
+        title: resolveSessionDisplayTitle(record.sessionId, {
+          record,
+          runtime,
+          tasks: record.requirementId !== undefined ? this.state.tasksByRequirement[record.requirementId] : undefined,
+          projects: req?.projects,
+        }),
         panelId: record.panelId,
         ...(record.requirementId !== undefined ? { requirementId: record.requirementId } : {}),
         role: record.role,
@@ -789,12 +803,17 @@ export class HubClientStore {
           collision.requirementIds.some(reqId => panelReqIds.has(reqId)),
         )
 
+    const unavailableRequirements = panelReqs.filter(
+      req => snapshot.taskSummaries[req.id]?.unavailable === true,
+    )
+
     return {
       attentionSessions,
       failedSessions,
       runningSessions,
       unreadSessions,
       repoCollisions,
+      unavailableRequirements,
     }
   }
 }

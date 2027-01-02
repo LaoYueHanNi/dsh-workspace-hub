@@ -498,11 +498,13 @@ export const hubApi = {
     requirementId: string,
     relativePath: string,
     content?: string,
+    options?: { overwrite?: boolean },
   ): Promise<ArtifactEntry> =>
     callHubRpc('artifacts.create', {
       requirementId,
       relativePath,
       ...(content !== undefined ? { content } : {}),
+      ...(options?.overwrite === true ? { overwrite: true } : {}),
     }),
 
   listHostDirectories: (): Promise<HostDirectoryItem[]> => callHubRpc('host.directories'),

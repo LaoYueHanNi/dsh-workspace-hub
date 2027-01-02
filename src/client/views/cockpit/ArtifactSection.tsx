@@ -21,6 +21,7 @@ interface PreviewState {
   absolutePath: string
   content: string
   truncated: boolean
+  managed: boolean
 }
 
 function detectCodeLang(relativePath: string): string | null {
@@ -59,6 +60,9 @@ export function ArtifactSection({
   const [creating, setCreating] = useState(false)
   const [preview, setPreview] = useState<PreviewState | null>(null)
   const [loadingPreview, setLoadingPreview] = useState(false)
+  const [editingPreview, setEditingPreview] = useState(false)
+  const [editDraft, setEditDraft] = useState('')
+  const [savingEdit, setSavingEdit] = useState(false)
 
   const loadList = useCallback(async (): Promise<void> => {
     setLoading(true)
@@ -75,6 +79,7 @@ export function ArtifactSection({
 
   useEffect(() => {
     setPreview(null)
+    setEditingPreview(false)
     void loadList()
   }, [loadList])
 
@@ -83,9 +88,13 @@ export function ArtifactSection({
     if (trimmed === '') return
     setCreating(true)
     try {
-      await hubApi.createArtifact(requirement.id, trimmed, '')
+      const created = await hubApi.createArtifact(requirement.id, trimmed)
       setNewDocName('')
       await loadList()
+      const res = await hubApi.readArtifact(requirement.id, created.relativePath)
+      setPreview({ ...res, managed: created.managed === true })
+      setEditDraft(res.content)
+      setEditingPreview(true)
     } catch (err) {
       const formatted = formatHubError(err, t)
       onNotify('error', formatted.message, formatted.detail !== undefined ? { detail: formatted.detail } : undefined)
@@ -97,14 +106,33 @@ export function ArtifactSection({
   const handleOpenPreview = async (entry: ArtifactEntry): Promise<void> => {
     if (entry.isDirectory) return
     setLoadingPreview(true)
+    setEditingPreview(false)
     try {
       const res = await hubApi.readArtifact(requirement.id, entry.relativePath)
-      setPreview(res)
+      setPreview({ ...res, managed: entry.managed === true })
+      setEditDraft(res.content)
     } catch (err) {
       const formatted = formatHubError(err, t)
       onNotify('error', formatted.message, formatted.detail !== undefined ? { detail: formatted.detail } : undefined)
     } finally {
       setLoadingPreview(false)
+    }
+  }
+
+  const handleSaveEdit = async (): Promise<void> => {
+    if (preview === null) return
+    setSavingEdit(true)
+    try {
+      await hubApi.createArtifact(requirement.id, preview.relativePath, editDraft, { overwrite: true })
+      setPreview(prev => (prev !== null ? { ...prev, content: editDraft } : null))
+      setEditingPreview(false)
+      await loadList()
+      onNotify('info', t('artifacts.saved'))
+    } catch (err) {
+      const formatted = formatHubError(err, t)
+      onNotify('error', formatted.message, formatted.detail !== undefined ? { detail: formatted.detail } : undefined)
+    } finally {
+      setSavingEdit(false)
     }
   }
 
@@ -177,8 +205,8 @@ export function ArtifactSection({
         <h3 className={css.sectionTitle}>{t('artifacts.title')}</h3>
         <div className={css.inlineGroup}>
           <input
-            className={base.input}
-            style={{ width: 220 }}
+            className={`${base.input} ${base.inputSm}`}
+            style={{ width: 220, maxWidth: '100%' }}
             value={newDocName}
             placeholder={t('artifacts.newDocPlaceholder')}
             onChange={e => setNewDocName(e.target.value)}
@@ -220,23 +248,80 @@ export function ArtifactSection({
       )}
 
       {(preview !== null || loadingPreview) && (
-        <div className={css.drawerBackdrop} onClick={() => setPreview(null)}>
+        <div
+          className={css.drawerBackdrop}
+          onClick={() => {
+            if (!savingEdit) {
+              setPreview(null)
+              setEditingPreview(false)
+            }
+          }}
+        >
           <div className={css.drawerPanel} role="dialog" aria-modal="true" onClick={e => e.stopPropagation()}>
             <div className={css.drawerHeader}>
               <h3 className={css.drawerTitle}>
                 {preview?.relativePath ?? t('artifacts.previewTitle')}
               </h3>
-              <button
-                type="button"
-                className={`${base.btn} ${base.btnSm} ${base.btnGhost}`}
-                onClick={() => setPreview(null)}
-              >
-                ✕
-              </button>
+              <div className={css.inlineGroup}>
+                {preview !== null && !preview.managed && !preview.truncated && !editingPreview && (
+                  <button
+                    type="button"
+                    className={`${base.btn} ${base.btnSm}`}
+                    onClick={() => {
+                      setEditDraft(preview.content)
+                      setEditingPreview(true)
+                    }}
+                  >
+                    {t('common.edit')}
+                  </button>
+                )}
+                {editingPreview && (
+                  <>
+                    <button
+                      type="button"
+                      className={`${base.btn} ${base.btnSm} ${base.btnPrimary}`}
+                      disabled={savingEdit}
+                      onClick={() => void handleSaveEdit()}
+                    >
+                      {t('common.save')}
+                    </button>
+                    <button
+                      type="button"
+                      className={`${base.btn} ${base.btnSm}`}
+                      disabled={savingEdit}
+                      onClick={() => {
+                        setEditDraft(preview?.content ?? '')
+                        setEditingPreview(false)
+                      }}
+                    >
+                      {t('common.cancel')}
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  className={`${base.btn} ${base.btnSm} ${base.btnGhost} ${base.btnIconSm}`}
+                  disabled={savingEdit}
+                  onClick={() => {
+                    setPreview(null)
+                    setEditingPreview(false)
+                  }}
+                >
+                  ✕
+                </button>
+              </div>
             </div>
             <div className={css.drawerBody}>
               {loadingPreview || preview === null ? (
                 <span className={css.hintText}>{t('common.loading')}</span>
+              ) : editingPreview ? (
+                <textarea
+                  className={base.textarea}
+                  style={{ minHeight: 360, fontFamily: 'var(--ds-font-family-code, ui-monospace, monospace)' }}
+                  value={editDraft}
+                  onChange={e => setEditDraft(e.target.value)}
+                  autoFocus
+                />
               ) : (
                 <>
                   {preview.truncated && (
@@ -244,7 +329,11 @@ export function ArtifactSection({
                       <span>{t('artifacts.truncated')}</span>
                     </div>
                   )}
-                  {codeLang !== null ? (
+                  {preview.content.trim() === '' ? (
+                    <div className={base.emptyState}>
+                      <p className={base.emptyDesc}>{t('artifacts.emptyFile')}</p>
+                    </div>
+                  ) : codeLang !== null ? (
                     <FenceCodeBlock
                       lang={codeLang}
                       code={preview.content}

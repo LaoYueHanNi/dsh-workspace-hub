@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import { detectBatchWriteScopeCollisions } from '../../../shared/dag.ts'
 import type { Requirement, WorkTaskView } from '../../../shared/types.ts'
 import type { TranslateFn } from '../../locales.ts'
+import { resolveSessionDisplayTitle } from '../../session-display.ts'
 import type { HubClientStore, HubClientStoreState } from '../../store/hub-store.ts'
 import css from '../../styles/cockpit.module.css'
 import base from '../../styles/tokens-base.module.css'
@@ -200,7 +201,15 @@ export function TaskSection({
             {group.items.map((task) => {
               const ownerId = task.ownerSessionId
               const ownerStatus = ownerId !== undefined ? store.getSessionLiveStatus(ownerId) : undefined
-              const ownerTitle = ownerId !== undefined ? (sessionRuntime[ownerId]?.title ?? ownerId) : undefined
+              const ownerTitle = ownerId !== undefined
+                ? resolveSessionDisplayTitle(ownerId, {
+                    record: state.snapshot?.sessions[ownerId],
+                    runtime: sessionRuntime[ownerId],
+                    tasks,
+                    projects: requirement.projects,
+                    t,
+                  })
+                : undefined
               return (
                 <TaskCard
                   key={task.id}

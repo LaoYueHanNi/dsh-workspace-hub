@@ -138,10 +138,10 @@ export function KanbanBoardView({
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') setOpenMenuReqId(null)
     }
-    document.addEventListener('click', close)
+    document.addEventListener('mousedown', close)
     document.addEventListener('keydown', onKey)
     return () => {
-      document.removeEventListener('click', close)
+      document.removeEventListener('mousedown', close)
       document.removeEventListener('keydown', onKey)
     }
   }, [openMenuReqId])
@@ -319,7 +319,7 @@ export function KanbanBoardView({
     void moveRequirementToStatus(req, targetStatus)
   }
 
-  const renderRequirementCard = (req: Requirement) => {
+  const renderRequirementCard = (req: Requirement, openMenuUp = false) => {
     const taskSummary = snapshot?.taskSummaries[req.id]
     const visibleSessions = sessionsByReq.get(req.id) ?? []
     const activeVisibleSessions = visibleSessions.filter(
@@ -388,20 +388,21 @@ export function KanbanBoardView({
             {targets.length > 0 && (
               <div
                 className={css.cardMenuWrap}
+                onMouseDown={e => e.stopPropagation()}
                 onClick={e => e.stopPropagation()}
               >
                 <button
                   type="button"
-                  className={cx(base.btn, base.btnSm, base.btnGhost)}
+                  className={cx(base.btn, base.btnSm, base.btnGhost, base.btnIconSm)}
                   aria-label={t('common.more')}
                   aria-haspopup="menu"
                   aria-expanded={menuOpen}
                   onClick={() => setOpenMenuReqId(prev => (prev === req.id ? null : req.id))}
                 >
-                  …
+                  ⋯
                 </button>
                 {menuOpen && (
-                  <div className={css.cardMenu} role="menu">
+                  <div className={cx(css.cardMenu, openMenuUp && css.cardMenuUp)} role="menu">
                     <div className={css.cardMenuTitle}>{t('req.moveTo')}</div>
                     {targets.map(target => (
                       <button
@@ -413,7 +414,7 @@ export function KanbanBoardView({
                       >
                         <span>{t(STATUS_LABEL_KEY[target])}</span>
                         {suggested === target && (
-                          <span className={cx(base.badge, base.badgeBrand)}>✓</span>
+                          <span className={cx(base.badge, base.badgeBrand)}>★</span>
                         )}
                       </button>
                     ))}
@@ -643,12 +644,12 @@ export function KanbanBoardView({
                     <>
                       <button
                         type="button"
-                        className={cx(base.btn, base.btnSm, base.btnGhost)}
+                        className={cx(base.btn, base.btnSm, css.expandColBtn)}
                         title={t('common.expand')}
                         aria-label={t('common.expand')}
                         onClick={() => setCompletedCollapsed(false)}
                       >
-                        ▸
+                        «
                       </button>
                       <span className={base.badge}>{colReqs.length}</span>
                       <h3 className={cx(css.columnTitle, css.columnTitleVertical)}>{colLabel}</h3>
@@ -696,7 +697,9 @@ export function KanbanBoardView({
                     {colReqs.length === 0 ? (
                       <div className={css.columnEmpty}>{t('kanban.emptyColumn')}</div>
                     ) : (
-                      colReqs.map(req => renderRequirementCard(req))
+                      colReqs.map((req, idx) =>
+                        renderRequirementCard(req, colReqs.length >= 2 && idx === colReqs.length - 1),
+                      )
                     )}
                   </div>
                 )}
@@ -733,7 +736,7 @@ export function KanbanBoardView({
               </div>
             ) : (
               <div className={css.canceledGrid}>
-                {canceledRequirements.map(req => renderRequirementCard(req))}
+                {canceledRequirements.map(req => renderRequirementCard(req, true))}
               </div>
             )}
           </section>

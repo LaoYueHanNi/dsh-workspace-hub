@@ -74,9 +74,18 @@ export function PanelSettingsModal({
   }, [onClose, submitting])
 
   const handleBrowseRoot = async (): Promise<void> => {
-    const picked = await pickDirectory()
-    if (picked !== null && picked.trim() !== '') {
-      setPanelRoot(picked)
+    setError(null)
+    try {
+      const picked = await pickDirectory()
+      if (picked !== null && picked.trim() !== '') {
+        setPanelRoot(picked)
+        if (error?.field === 'panelRoot') setError(null)
+      }
+    } catch (err: unknown) {
+      setError({
+        message: t('dirPicker.unavailable'),
+        detail: err instanceof Error ? err.message : String(err),
+      })
     }
   }
 
@@ -94,19 +103,27 @@ export function PanelSettingsModal({
   }
 
   const handleBrowseProjectPath = async (key: string): Promise<void> => {
-    const picked = await pickDirectory()
-    if (picked === null || picked.trim() === '') return
-    setProjects(prev =>
-      prev.map(item =>
-        item.key === key
-          ? {
-              ...item,
-              path: picked,
-              name: item.name.trim() === '' ? pathBasename(picked) : item.name,
-            }
-          : item,
-      ),
-    )
+    setError(null)
+    try {
+      const picked = await pickDirectory()
+      if (picked === null || picked.trim() === '') return
+      setProjects(prev =>
+        prev.map(item =>
+          item.key === key
+            ? {
+                ...item,
+                path: picked,
+                name: item.name.trim() === '' ? pathBasename(picked) : item.name,
+              }
+            : item,
+        ),
+      )
+    } catch (err: unknown) {
+      setError({
+        message: t('dirPicker.unavailable'),
+        detail: err instanceof Error ? err.message : String(err),
+      })
+    }
   }
 
   const handleToggleImport = async (): Promise<void> => {
@@ -286,40 +303,56 @@ export function PanelSettingsModal({
 
           <div className={modalCss.gridTwo}>
             <div className={modalCss.field}>
-              <label className={modalCss.fieldLabel}>{t('panel.name')}</label>
+              <label className={modalCss.fieldLabel} htmlFor="wh-panel-name">
+                {t('panel.name')} <span className={modalCss.requiredMark}>*</span>
+              </label>
               <input
+                id="wh-panel-name"
                 className={`${baseCss.input} ${invalidField === 'name' ? modalCss.fieldErrorInput : ''}`}
                 aria-invalid={invalidField === 'name'}
                 value={name}
-                onChange={e => setName(e.target.value)}
+                onChange={(e) => {
+                  setName(e.target.value)
+                  if (invalidField === 'name') setError(null)
+                }}
                 placeholder={t('panel.namePlaceholder')}
                 autoFocus
               />
             </div>
 
             <div className={modalCss.field}>
-              <label className={modalCss.fieldLabel}>{t('panel.wipLimit')}</label>
+              <label className={modalCss.fieldLabel} htmlFor="wh-panel-wip">{t('panel.wipLimit')}</label>
               <input
+                id="wh-panel-wip"
                 type="number"
                 min={0}
                 step={1}
                 className={`${baseCss.input} ${invalidField === 'wipLimit' ? modalCss.fieldErrorInput : ''}`}
                 aria-invalid={invalidField === 'wipLimit'}
                 value={wipLimitStr}
-                onChange={e => setWipLimitStr(e.target.value)}
+                onChange={(e) => {
+                  setWipLimitStr(e.target.value)
+                  if (invalidField === 'wipLimit') setError(null)
+                }}
               />
               <p className={modalCss.fieldHint}>{t('panel.wipLimitHint')}</p>
             </div>
           </div>
 
           <div className={modalCss.field}>
-            <label className={modalCss.fieldLabel}>{t('panel.root')}</label>
+            <label className={modalCss.fieldLabel} htmlFor="wh-panel-root">
+              {t('panel.root')} <span className={modalCss.requiredMark}>*</span>
+            </label>
             <div className={modalCss.inlineRow}>
               <input
+                id="wh-panel-root"
                 className={`${baseCss.input} ${invalidField === 'panelRoot' ? modalCss.fieldErrorInput : ''}`}
                 aria-invalid={invalidField === 'panelRoot'}
                 value={panelRoot}
-                onChange={e => setPanelRoot(e.target.value)}
+                onChange={(e) => {
+                  setPanelRoot(e.target.value)
+                  if (invalidField === 'panelRoot') setError(null)
+                }}
                 placeholder={t('panel.rootPlaceholder')}
               />
               <button
@@ -449,10 +482,21 @@ export function PanelSettingsModal({
                               prev.map(item => (item.key === proj.key ? { ...item, path: e.target.value } : item)),
                             )
                           }
+                          onBlur={(e) => {
+                            const rawPath = e.target.value.trim()
+                            if (rawPath === '') return
+                            setProjects(prev =>
+                              prev.map(item =>
+                                item.key === proj.key && item.name.trim() === ''
+                                  ? { ...item, name: pathBasename(rawPath) }
+                                  : item,
+                              ),
+                            )
+                          }}
                         />
                         <button
                           type="button"
-                          className={`${baseCss.btn} ${baseCss.btnSm}`}
+                          className={baseCss.btn}
                           onClick={() => void handleBrowseProjectPath(proj.key)}
                         >
                           {t('common.browse')}
@@ -483,7 +527,7 @@ export function PanelSettingsModal({
                       />
                       <button
                         type="button"
-                        className={`${baseCss.btn} ${baseCss.btnSm} ${baseCss.btnDanger}`}
+                        className={`${baseCss.btn} ${baseCss.btnDanger}`}
                         onClick={() => setProjects(prev => prev.filter(item => item.key !== proj.key))}
                       >
                         {t('common.delete')}

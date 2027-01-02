@@ -1,14 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { formatPathCompact } from '../../shared/naming.ts'
 import type { ManagedSessionRole, Requirement } from '../../shared/types.ts'
 import type { HubConnectionState } from '../api.ts'
 import type { LocaleKey } from '../locales.ts'
+import { resolveSessionDisplayTitle } from '../session-display.ts'
 import type { HubAttentionSessionItem } from '../store/hub-store.ts'
 import type { AttentionBarProps } from '../view-contracts.ts'
 import { SessionStatusDot } from './SessionStatusDot.tsx'
 import base from '../styles/tokens-base.module.css'
 import css from '../styles/kanban.module.css'
 
-type OpenMenuKind = 'attention' | 'failed' | 'collision' | 'running' | 'unread' | null
+type OpenMenuKind = 'attention' | 'failed' | 'unavailable' | 'collision' | 'running' | 'unread' | null
 
 const CONNECTION_LABEL_KEY: Readonly<Record<HubConnectionState, LocaleKey>> = {
   connecting: 'connection.connecting',
@@ -87,6 +89,7 @@ export function AttentionBar({
 
   const allClear = summary.attentionSessions.length === 0
     && summary.failedSessions.length === 0
+    && summary.unavailableRequirements.length === 0
     && summary.repoCollisions.length === 0
     && summary.runningSessions.length === 0
     && summary.unreadSessions.length === 0
@@ -112,6 +115,13 @@ export function AttentionBar({
     <div className={css.dropdown} role="menu">
       {items.map((item) => {
         const req = item.requirementId !== undefined ? reqMap.get(item.requirementId) : undefined
+        const displayTitle = resolveSessionDisplayTitle(item.sessionId, {
+          record: item.record,
+          runtime: item.runtime,
+          tasks: item.requirementId !== undefined ? state.tasksByRequirement[item.requirementId] : undefined,
+          projects: req?.projects,
+          t,
+        })
         return (
           <button
             key={item.sessionId}
@@ -126,7 +136,7 @@ export function AttentionBar({
           >
             <SessionStatusDot status={item.status} />
             <span className={css.dropdownItemMain}>
-              <span className={css.dropdownItemTitle}>{item.title}</span>
+              <span className={css.dropdownItemTitle}>{displayTitle}</span>
               <span className={css.dropdownItemSub}>
                 {req !== undefined ? `${req.title} · ` : ''}
                 {t(ROLE_LABEL_KEY[item.role])}
@@ -140,18 +150,62 @@ export function AttentionBar({
 
   return (
     <div ref={rootRef} className={css.attentionBar} aria-label={t('attention.title')}>
-      <span className={css.connChip} title={connectionLabel} aria-label={connectionLabel}>
-        <span className={cx(css.connDot, connDotClass)} aria-hidden="true" />
-        {state.connectionState !== 'open' && <span>{connectionLabel}</span>}
-      </span>
+      {state.connectionState !== 'open' && (
+        <span className={css.connChip} title={connectionLabel} aria-label={connectionLabel}>
+          <span className={cx(css.connDot, connDotClass)} aria-hidden="true" />
+          <span>{connectionLabel}</span>
+        </span>
+      )}
 
       {allClear ? (
-        <span className={css.pillAllClear}>
+        <span className={css.pillAllClear} title={connectionLabel}>
           <SessionStatusDot status="unread" title={t('attention.allClear')} />
           <span>{t('attention.allClear')}</span>
         </span>
       ) : (
         <>
+          {summary.unavailableRequirements.length > 0 && (
+            <div className={css.pillWrap}>
+              <button
+                type="button"
+                className={cx(css.pill, css.pillAttention)}
+                aria-expanded={openMenu === 'unavailable'}
+                onClick={() => {
+                  if (summary.unavailableRequirements.length === 1 && summary.unavailableRequirements[0] !== undefined) {
+                    setOpenMenu(null)
+                    onOpenRequirement(summary.unavailableRequirements[0].id)
+                    return
+                  }
+                  toggleMenu('unavailable')
+                }}
+              >
+                <span>{t('attention.dirUnavailable', { count: summary.unavailableRequirements.length })}</span>
+                {summary.unavailableRequirements.length > 1 && <span className={css.caret} aria-hidden="true">▾</span>}
+              </button>
+              {openMenu === 'unavailable' && (
+                <div className={css.dropdown} role="menu">
+                  {summary.unavailableRequirements.map(req => (
+                    <button
+                      key={req.id}
+                      type="button"
+                      role="menuitem"
+                      className={css.dropdownItem}
+                      title={req.dirPath}
+                      onClick={() => {
+                        setOpenMenu(null)
+                        onOpenRequirement(req.id)
+                      }}
+                    >
+                      <span className={css.dropdownItemMain}>
+                        <span className={css.dropdownItemTitle}>{req.title}</span>
+                        <span className={css.dropdownItemSub}>{formatPathCompact(req.dirPath, 44)}</span>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
           {summary.attentionSessions.length > 0 && (
             <div className={css.pillWrap}>
               <button
@@ -216,7 +270,7 @@ export function AttentionBar({
                         })}
                       </div>
                       <div className={css.collisionPath} title={col.repoPath}>
-                        {col.repoPath}
+                        {formatPathCompact(col.repoPath, 44)}
                       </div>
                       <div className={css.collisionReqList}>
                         {col.requirementIds.map((reqId) => {

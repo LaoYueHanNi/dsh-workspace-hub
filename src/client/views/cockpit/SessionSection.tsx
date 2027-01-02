@@ -9,6 +9,7 @@ import { hubApi } from '../../api.ts'
 import { SessionStatusDot } from '../../components/SessionStatusDot.tsx'
 import { formatHubError } from '../../format-feedback.ts'
 import type { LocaleKey, TranslateFn } from '../../locales.ts'
+import { resolveSessionDisplayTitle } from '../../session-display.ts'
 import type { HubClientStore, HubClientStoreState } from '../../store/hub-store.ts'
 import css from '../../styles/cockpit.module.css'
 import base from '../../styles/tokens-base.module.css'
@@ -102,7 +103,13 @@ export function SessionSection({
   const renderNode = (node: SessionTreeNode, depth = 0) => {
     const rec = node.record
     const liveStatus = store.getSessionLiveStatus(rec.sessionId)
-    const title = node.runtime?.title ?? rec.sessionId
+    const title = resolveSessionDisplayTitle(rec.sessionId, {
+      record: rec,
+      runtime: node.runtime,
+      tasks,
+      projects: requirement.projects,
+      t,
+    })
     const archived = node.runtime?.archived === true
     const roleKey = `session.role.${rec.role}` as LocaleKey
     const liveKey = `session.live.${liveStatus}` as LocaleKey
@@ -125,35 +132,47 @@ export function SessionSection({
           </button>
 
           <div className={css.sessionControls}>
-            <select
-              className={css.miniSelect}
-              aria-label={t('session.changeProject')}
-              value={rec.projectId ?? ''}
-              onChange={(e) => {
-                const val = e.target.value
-                void handleUpdateTag(rec, { projectId: val === '' ? null : val })
-              }}
-            >
-              <option value="">{t('session.noProjectTag')}</option>
-              {requirement.projects.map(p => (
-                <option key={p.projectId} value={p.projectId}>{p.nameSnapshot}</option>
-              ))}
-            </select>
+            <span className={css.miniSelectWrap}>
+              <select
+                className={css.miniSelect}
+                aria-label={t('session.changeProject')}
+                title={
+                  requirement.projects.find(p => p.projectId === rec.projectId)?.nameSnapshot
+                  ?? t('session.noProjectTag')
+                }
+                value={rec.projectId ?? ''}
+                onChange={(e) => {
+                  const val = e.target.value
+                  void handleUpdateTag(rec, { projectId: val === '' ? null : val })
+                }}
+              >
+                <option value="">{t('session.noProjectTag')}</option>
+                {requirement.projects.map(p => (
+                  <option key={p.projectId} value={p.projectId}>{p.nameSnapshot}</option>
+                ))}
+              </select>
+            </span>
 
-            <select
-              className={css.miniSelect}
-              aria-label={t('session.changeTask')}
-              value={rec.taskId ?? ''}
-              onChange={(e) => {
-                const val = e.target.value
-                void handleUpdateTag(rec, { taskId: val === '' ? null : val })
-              }}
-            >
-              <option value="">{t('session.noTaskTag')}</option>
-              {tasks.map(task => (
-                <option key={task.id} value={task.id}>{task.id} {task.title}</option>
-              ))}
-            </select>
+            <span className={css.miniSelectWrap}>
+              <select
+                className={css.miniSelect}
+                aria-label={t('session.changeTask')}
+                title={(() => {
+                  const matched = tasks.find(task => task.id === rec.taskId)
+                  return matched !== undefined ? `${matched.id} ${matched.title}` : t('session.noTaskTag')
+                })()}
+                value={rec.taskId ?? ''}
+                onChange={(e) => {
+                  const val = e.target.value
+                  void handleUpdateTag(rec, { taskId: val === '' ? null : val })
+                }}
+              >
+                <option value="">{t('session.noTaskTag')}</option>
+                {tasks.map(task => (
+                  <option key={task.id} value={task.id}>{task.id} {task.title}</option>
+                ))}
+              </select>
+            </span>
 
             <button
               type="button"
@@ -196,7 +215,10 @@ export function SessionSection({
         <div className={css.sessionPanel}>
           <h4 className={css.sectionTitle}>
             {t('session.coordinatorSectionTitle')}
-            <span className={base.badge}>{coordinators.length}</span>
+            <span className={base.badge}>
+              {coordinators.filter(n => n.runtime?.archived !== true).length}
+              {coordinators.some(n => n.runtime?.archived === true) ? `/${coordinators.length}` : ''}
+            </span>
           </h4>
           {coordinators.length === 0 ? (
             <span className={css.hintText}>{t('session.coordinatorEmpty')}</span>
@@ -210,7 +232,10 @@ export function SessionSection({
         <div className={css.sessionPanel}>
           <h4 className={css.sectionTitle}>
             {t('session.sectionTitle')}
-            <span className={base.badge}>{subTree.length}</span>
+            <span className={base.badge}>
+              {subTree.filter(n => n.runtime?.archived !== true).length}
+              {subTree.some(n => n.runtime?.archived === true) ? `/${subTree.length}` : ''}
+            </span>
           </h4>
           {subTree.length === 0 ? (
             <span className={css.hintText}>{t('session.empty')}</span>

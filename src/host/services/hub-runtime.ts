@@ -5,7 +5,7 @@ import {
   type HubStateSnapshot,
   type RequirementTaskSummary,
 } from '../../shared/types.ts'
-import { computeRepoCollisions } from '../../shared/naming.ts'
+import { computeGitRepoCollisions } from '../path-utils.ts'
 import type {
   AgentsMdSyncLike,
   ArtifactsServiceLike,
@@ -86,14 +86,21 @@ export function createHubRuntimeServices(deps: CreateHubRuntimeServicesDeps): {
   })
 
   const getState = async (): Promise<HubStateSnapshot> => {
-    // Fast in-memory index snapshot: zero full disk or Git probes.
     const snap = deps.registry.getSnapshot()
     const managedIds = new Set(Object.keys(snap.sessions))
-    const { sessionRuntime, unboundSessions } = await dsh.collectSessionRuntime(managedIds)
+    const [{ sessionRuntime, unboundSessions }, refreshedSummaries, repoCollisions] = await Promise.all([
+      dsh.collectSessionRuntime(managedIds),
+      deps.taskStore.refreshDirectoryAvailability !== undefined
+        ? deps.taskStore.refreshDirectoryAvailability(snap.requirements)
+        : Promise.resolve(undefined),
+      computeGitRepoCollisions(snap.requirements),
+    ])
 
-    const taskSummaries: Record<string, RequirementTaskSummary> = {}
-    for (const req of snap.requirements) {
-      taskSummaries[req.id] = deps.taskStore.getCachedSummary(req.id)
+    const taskSummaries: Record<string, RequirementTaskSummary> = refreshedSummaries ?? {}
+    if (refreshedSummaries === undefined) {
+      for (const req of snap.requirements) {
+        taskSummaries[req.id] = deps.taskStore.getCachedSummary(req.id)
+      }
     }
 
     return {
@@ -106,7 +113,7 @@ export function createHubRuntimeServices(deps: CreateHubRuntimeServicesDeps): {
       archiveBatches: snap.archiveBatches,
       sessionRuntime,
       unboundSessions,
-      repoCollisions: computeRepoCollisions(snap.requirements),
+      repoCollisions,
       capabilities: getCapabilities(),
     }
   }

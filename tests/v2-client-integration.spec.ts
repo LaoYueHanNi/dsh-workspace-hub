@@ -673,9 +673,18 @@ describe('V2 end-to-end smoke flow (real persistence + RPC + SSE + Agent tools +
       expect(clientStore.getSnapshot().snapshot?.sessionRuntime[t1SessionId]?.archived).toBe(false)
       expect(clientStore.getSnapshot().snapshot?.sessionRuntime[t1SessionId]?.pinned).toBe(true)
 
-      // 7. Clean worktrees with deleteManagedFocusWorkspaces=true: removes worktrees, unregisters temporary focus workspace, preserves sessions!
+      // 7. Clean worktrees: dirty worktrees reject without force, then force=true + deleteManagedFocusWorkspaces=true cleans cleanly!
+      await expect(
+        rpcInvoker('worktree.clean', {
+          requirementId: reqId,
+          deleteManagedFocusWorkspaces: true,
+        }),
+      ).rejects.toThrow(/worktree-dirty/)
+      expect(removedWorktreePaths).toHaveLength(0)
+
       const cleaned = await rpcInvoker('worktree.clean', {
         requirementId: reqId,
+        force: true,
         deleteManagedFocusWorkspaces: true,
       })
       expect(cleaned.removedPaths).toHaveLength(2)

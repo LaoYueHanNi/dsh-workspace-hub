@@ -30,11 +30,22 @@
   min-width: 0;
 }
 
+.sidebarToggleBtn {
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  padding: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+}
+
 .panelSelect {
   width: auto;
   min-width: 160px;
   max-width: 240px;
   height: 28px;
+  line-height: 26px;
   font-weight: 500;
 }
 
@@ -49,7 +60,10 @@
 }
 
 .tabBtn {
-  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
   padding: 0 10px;
   border: none;
   border-radius: var(--dsw-radius-xs, 4px);
@@ -58,8 +72,10 @@
   font-family: inherit;
   font-size: 12px;
   font-weight: 500;
+  line-height: 1;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
   transition: background-color 0.12s ease, color 0.12s ease;
 }
 

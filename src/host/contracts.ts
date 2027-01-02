@@ -396,6 +396,10 @@ export interface TaskStoreLike {
   getCachedSummary(requirementId: string): RequirementTaskSummary
   /** Preload summaries for requirements at startup or on refresh. */
   preloadSummaries(requirements: readonly Requirement[]): Promise<Record<string, RequirementTaskSummary>>
+  /** Lightweight directory accessibility check across requirements without reading task files when cached. */
+  refreshDirectoryAvailability?(requirements: readonly Requirement[]): Promise<Record<string, RequirementTaskSummary>>
+  /** Synchronize a requirement's directory availability flag into summary cache (e.g. after health check). */
+  markDirectoryAvailability?(req: Requirement, dirExists: boolean): Promise<RequirementTaskSummary>
   /** Serialized per-requirement transactional mutation of `tasks.jsonl`. */
   mutateTasks<T>(
     req: Requirement,
@@ -426,7 +430,12 @@ export interface ArtifactsServiceLike {
     req: Requirement,
     relativePath: string,
   ): Promise<{ relativePath: string; absolutePath: string; content: string; truncated: boolean }>
-  createArtifact(req: Requirement, relativePath: string, initialContent?: string): Promise<ArtifactEntry>
+  createArtifact(
+    req: Requirement,
+    relativePath: string,
+    initialContent?: string,
+    options?: { overwrite?: boolean },
+  ): Promise<ArtifactEntry>
 }
 
 // ============================================================================

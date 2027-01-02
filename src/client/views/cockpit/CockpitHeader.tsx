@@ -353,13 +353,13 @@ export function CockpitHeader({
             <div ref={menuRef} className={css.menuWrap}>
               <button
                 type="button"
-                className={`${base.btn} ${base.btnSm}`}
+                className={`${base.btn} ${base.btnSm} ${base.btnIconSm}`}
                 aria-label={t('common.more')}
                 aria-haspopup="menu"
                 aria-expanded={menuOpen}
                 onClick={() => setMenuOpen(prev => !prev)}
               >
-                …
+                ⋯
               </button>
 
               {menuOpen && (
@@ -445,30 +445,33 @@ export function CockpitHeader({
                     </span>
                   </button>
 
-                  <div className={css.menuDivider} />
+                  {activeSessionCount > 0 && (
+                    <>
+                      <div className={css.menuDivider} />
 
-                  <div className={css.menuFieldRow}>
-                    <label className={css.checkInlineLabel}>
-                      <Checkbox
-                        checked={stopActiveOnArchive}
-                        onChange={setStopActiveOnArchive}
-                      />
-                      <span>{t('session.archiveForce')}</span>
-                    </label>
-                  </div>
+                      <div className={css.menuFieldRow}>
+                        <label className={css.checkInlineLabel}>
+                          <Checkbox
+                            checked={stopActiveOnArchive}
+                            onChange={setStopActiveOnArchive}
+                          />
+                          <span>{t('session.archiveForce')}</span>
+                        </label>
+                      </div>
 
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className={css.menuItem}
-                    disabled={activeSessionCount === 0}
-                    onClick={() => {
-                      setMenuOpen(false)
-                      void handleTriggerArchive()
-                    }}
-                  >
-                    <span>{t('session.archiveAll')}</span>
-                  </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className={css.menuItem}
+                        onClick={() => {
+                          setMenuOpen(false)
+                          void handleTriggerArchive()
+                        }}
+                      >
+                        <span>{t('session.archiveAll')}</span>
+                      </button>
+                    </>
+                  )}
 
                   <div className={css.menuDivider} />
 
@@ -525,11 +528,10 @@ export function CockpitHeader({
           <div className={css.headerRow}>
             <div
               className={css.descDisplay}
-              style={{ flex: 1, cursor: 'pointer' }}
               onClick={() => setEditingDesc(true)}
             >
               <span className={requirement.description ? css.descText : css.descPlaceholder}>
-                {requirement.description ?? t('req.descriptionPlaceholder')}
+                {requirement.description ?? t('req.descriptionEmpty')}
               </span>
             </div>
             {requirement.projects.length > 0 && (
@@ -690,7 +692,7 @@ export function CockpitHeader({
               disabled={busy}
               onClick={() => void handleStageChange(suggested)}
             >
-              {t(STATUS_LABEL_KEY[suggested])}
+              {t('req.suggestMoveBtn', { stage: t(STATUS_LABEL_KEY[suggested]) })}
             </button>
           </div>
         )}

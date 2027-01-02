@@ -331,7 +331,7 @@ export function TaskEditModal({
                         }}
                       />
                       <span className={modalCss.monoTag}>{candidate.id}</span>
-                      <span className={modalCss.itemTitle} style={{ flex: 1 }}>
+                      <span className={modalCss.itemTitle} style={{ flex: 1, minWidth: 0 }}>
                         {candidate.title}
                       </span>
                       <span className={baseCss.badge}>

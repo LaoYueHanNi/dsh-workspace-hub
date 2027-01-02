@@ -15,7 +15,7 @@ import { resolvePathWithinRoot } from '../src/host/path-utils.ts'
 import type { HubDomainEvent, HubErrorCode } from '../src/shared/types.ts'
 
 describe('v2 structured domain errors & host path guard', () => {
-  it('maps all 13 HubErrorCode values to their canonical HTTP status codes', () => {
+  it('maps all 14 HubErrorCode values to their canonical HTTP status codes', () => {
     const expected: Record<HubErrorCode, number> = {
       'bad-request': 400,
       'not-found': 404,
@@ -27,6 +27,7 @@ describe('v2 structured domain errors & host path guard', () => {
       'requirement-invalid-transition': 409,
       'requirement-dir-unavailable': 409,
       'worktree-branch-conflict': 409,
+      'worktree-dirty': 409,
       'worktree-service-unavailable': 503,
       'prompt-dispatch-unavailable': 503,
       'internal-error': 500,

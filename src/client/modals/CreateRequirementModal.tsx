@@ -94,9 +94,18 @@ export function CreateRequirementModal({
   }, [dirMode, existingDirPath, customDirName, title, panel.panelRoot])
 
   const handleBrowseExisting = async (): Promise<void> => {
-    const picked = await pickDirectory()
-    if (picked !== null && picked.trim() !== '') {
-      setExistingDirPath(picked)
+    setError(null)
+    try {
+      const picked = await pickDirectory()
+      if (picked !== null && picked.trim() !== '') {
+        setExistingDirPath(picked)
+        if (error?.field === 'existingDirPath') setError(null)
+      }
+    } catch (err: unknown) {
+      setError({
+        message: t('dirPicker.unavailable'),
+        detail: err instanceof Error ? err.message : String(err),
+      })
     }
   }
 

@@ -258,6 +258,44 @@ export class TaskStore implements TaskStoreLike {
     return Object.fromEntries(entries)
   }
 
+  async refreshDirectoryAvailability(
+    requirements: readonly Requirement[],
+  ): Promise<Record<string, RequirementTaskSummary>> {
+    const entries = await Promise.all(
+      requirements.map(async (req): Promise<[string, RequirementTaskSummary]> => {
+        let dirExists = true
+        try {
+          await access(req.dirPath)
+        } catch {
+          dirExists = false
+        }
+        const summary = await this.markDirectoryAvailability(req, dirExists)
+        return [req.id, summary]
+      }),
+    )
+    return Object.fromEntries(entries)
+  }
+
+  async markDirectoryAvailability(req: Requirement, dirExists: boolean): Promise<RequirementTaskSummary> {
+    if (!dirExists) {
+      const unavailableSummary = createEmptySummary(true)
+      this.summaryCache.set(req.id, unavailableSummary)
+      return { ...unavailableSummary }
+    }
+    const existing = this.summaryCache.get(req.id)
+    if (existing !== undefined && existing.unavailable !== true) {
+      return { ...existing }
+    }
+    const read = await this.readTasksFromDisk(req)
+    if (read.kind === 'unavailable') {
+      const unavailableSummary = createEmptySummary(true)
+      this.summaryCache.set(req.id, unavailableSummary)
+      return { ...unavailableSummary }
+    }
+    const summary = this.updateCache(req.id, read)
+    return { ...summary }
+  }
+
   async mutateTasks<T>(
     req: Requirement,
     fn: (tasks: WorkTask[], now: number) => T | Promise<T>,

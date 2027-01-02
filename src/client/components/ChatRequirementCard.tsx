@@ -10,6 +10,7 @@ import type {
 import { hubApi } from '../api.ts'
 import { formatHubError } from '../format-feedback.ts'
 import { useHubT, type ExternalTranslateFn, type LocaleKey } from '../locales.ts'
+import { resolveSessionDisplayTitle } from '../session-display.ts'
 import { useHubStore, type HubClientStore } from '../store/hub-store.ts'
 import css from '../styles/chat-card.module.css'
 import tokens from '../styles/tokens-base.module.css'
@@ -301,7 +302,13 @@ export function ChatRequirementCard({
               const liveStatus = store.getSessionLiveStatus(sib.sessionId)
               const roleKey = `session.role.${sib.role}` as LocaleKey
               const liveKey = `session.live.${liveStatus}` as LocaleKey
-              const title = runtime?.title ?? sib.sessionId
+              const title = resolveSessionDisplayTitle(sib.sessionId, {
+                record: sib,
+                runtime,
+                tasks: reqTasks,
+                projects: requirement.projects,
+                t: tr,
+              })
               return (
                 <button
                   key={sib.sessionId}

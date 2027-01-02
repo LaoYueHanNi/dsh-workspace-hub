@@ -12,6 +12,8 @@ import { filterVisibleSessions } from '../shared/session-tree.ts'
 import { buildSessionFileAddress } from './api.ts'
 import { ChatRequirementCard } from './components/ChatRequirementCard.tsx'
 import { createTranslator, en, NS, zh, type LocaleKey } from './locales.ts'
+import type { HostBrowseDirectoryListing } from './modals/DirectoryBrowseModal.tsx'
+import { resolveSessionDisplayTitle } from './session-display.ts'
 import {
   HubClientStore,
   type DshSessionStatusServiceLike,
@@ -36,6 +38,15 @@ function SiblingActivityIcon() {
 interface UiWorkspaceLike {
   openSession?: (sessionId: string) => void
   pickDirectory?: () => Promise<string | null>
+  listDirectory?: (path?: string, signal?: AbortSignal) => Promise<HostBrowseDirectoryListing>
+  createDirectory?: (path: string, name: string) => Promise<string>
+}
+
+function getAdvertisedDirectoryPickerKind(): 'native' | 'browse' | undefined {
+  const raw = (globalThis as Record<string, unknown>).__DSH_DIRECTORY_PICKER_BACKEND__
+  if (typeof raw !== 'object' || raw === null || !('kind' in raw)) return undefined
+  const kind = (raw as { kind?: unknown }).kind
+  return kind === 'native' || kind === 'browse' ? kind : undefined
 }
 
 interface SidebarRightLike {
@@ -205,9 +216,27 @@ export function apply(ctx: ClientContext): void {
     setTimeout(tryOpen, 60)
   }
 
-  const pickDirectory = (): Promise<string | null> => {
+  const pickNativeDirectory = (): Promise<string | null> => {
     const uiWorkspace = clientCtx.get('uiWorkspace') as UiWorkspaceLike | undefined
     return uiWorkspace?.pickDirectory?.() ?? Promise.resolve(null)
+  }
+
+  const getBrowseDirectoryDriver = (): {
+    preferBrowse: boolean
+    listDirectory?: (path?: string, signal?: AbortSignal) => Promise<HostBrowseDirectoryListing>
+    createDirectory?: (path: string, name: string) => Promise<string>
+  } => {
+    const uiWorkspace = clientCtx.get('uiWorkspace') as UiWorkspaceLike | undefined
+    const advertised = getAdvertisedDirectoryPickerKind()
+    const hasList = typeof uiWorkspace?.listDirectory === 'function'
+    const hasNative = typeof uiWorkspace?.pickDirectory === 'function'
+    return {
+      preferBrowse: advertised === 'browse' || (!hasNative && hasList),
+      ...(hasList ? { listDirectory: (p?: string, sig?: AbortSignal) => uiWorkspace!.listDirectory!(p, sig) } : {}),
+      ...(typeof uiWorkspace?.createDirectory === 'function'
+        ? { createDirectory: (p: string, n: string) => uiWorkspace!.createDirectory!(p, n) }
+        : {}),
+    }
   }
 
   // Optional bridge 1: DSH 0.4 `uiSession:sessionStatus` for live AttentionBar & status dots.
@@ -249,7 +278,8 @@ export function apply(ctx: ClientContext): void {
         store: hubStore,
         openSession,
         openFileInSessionSidebar,
-        pickDirectory,
+        pickDirectory: pickNativeDirectory,
+        getBrowseDirectoryDriver,
         stayOnWorkbenchBriefly,
       }),
     }, WorkbenchShell),
@@ -322,7 +352,13 @@ export function apply(ctx: ClientContext): void {
             const liveStatus = hubStore.getSessionLiveStatus(sib.sessionId)
             if (!isIslandActiveStatus(liveStatus)) continue
 
-            const title = runtime?.title ?? sib.sessionId
+            const title = resolveSessionDisplayTitle(sib.sessionId, {
+              record: sib,
+              runtime,
+              tasks: hubStore.getSnapshot().tasksByRequirement[requirementId],
+              projects: requirement?.projects,
+              t: tr,
+            })
             const textKey: LocaleKey = liveStatus === 'attention'
               ? 'activity.siblingAttention'
               : liveStatus === 'failed'

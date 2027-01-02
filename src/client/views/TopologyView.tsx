@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { pathCompareKey } from '../../shared/naming.ts'
+import { formatPathCompact, pathCompareKey } from '../../shared/naming.ts'
 import type {
   RepoCollisionWarning,
   RequirementStatus,
@@ -36,8 +36,25 @@ interface PanelTopoNode {
   repoKey?: string
 }
 
-function truncateText(text: string, maxChars: number): string {
-  return text.length > maxChars ? `${text.slice(0, maxChars - 1)}…` : text
+function estimateTextPx(text: string, fontSize: number): number {
+  let width = 0
+  for (const ch of text) {
+    width += ch.charCodeAt(0) > 127 ? fontSize * 1.02 : fontSize * 0.6
+  }
+  return width
+}
+
+function truncateByPx(text: string, maxPx: number, fontSize: number): string {
+  if (estimateTextPx(text, fontSize) <= maxPx) return text
+  let acc = estimateTextPx('…', fontSize)
+  let out = ''
+  for (const ch of text) {
+    const cw = ch.charCodeAt(0) > 127 ? fontSize * 1.02 : fontSize * 0.6
+    if (acc + cw > maxPx) break
+    out += ch
+    acc += cw
+  }
+  return `${out}…`
 }
 
 function reqStatusLabel(status: RequirementStatus, t: TranslateFn): string {
@@ -174,7 +191,7 @@ export function TopologyView({
         w: nodeW.repo,
         h: nodeH,
         title: repo.name,
-        subtitle: repo.repoPath,
+        subtitle: formatPathCompact(repo.repoPath, 28),
         ...(isColliding ? { badge: t('kanban.collisionBadge'), danger: true } : {}),
         tooltip: isColliding
           ? `${repo.name}\n${repo.repoPath}\n${t('topology.sharedRepoWarn')}`
@@ -221,7 +238,7 @@ export function TopologyView({
       reqCount: reqNodes.length,
       repoCount: repoNodes.length,
       filteredRepoName,
-      width: colX.repo + nodeW.repo + 40,
+      width: colX.repo + nodeW.repo + 56,
       height: Math.max(340, contentHeight),
     }
   }, [snapshot, panel, includeTerminalReqs, filterRepoKey, t])
@@ -277,7 +294,7 @@ export function TopologyView({
           >
             <defs>
               <marker id="wh-ptopo-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--dsw-alias-border-l4, #8b949e)" />
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--dsw-alias-label-secondary, #8b949e)" />
               </marker>
               <marker id="wh-ptopo-arrow-safe" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
                 <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--dsw-alias-state-success-primary, #16a34a)" />
@@ -307,7 +324,7 @@ export function TopologyView({
                   ? 'var(--dsw-alias-state-success-primary, #16a34a)'
                   : isHighlightedEdge
                     ? 'var(--dsw-alias-state-business-primary, #2563eb)'
-                    : 'var(--dsw-alias-border-l4, #8b949e)'
+                    : 'var(--dsw-alias-label-secondary, #8b949e)'
               const markerEnd = edge.danger === true
                 ? 'url(#wh-ptopo-arrow-danger)'
                 : edge.safe === true
@@ -383,7 +400,7 @@ export function TopologyView({
                     fontWeight={600}
                     fill="var(--dsw-alias-label-primary, #1f2328)"
                   >
-                    {truncateText(node.title, node.badge !== undefined ? 18 : 26)}
+                    {truncateByPx(node.title, node.badge !== undefined ? node.w - 86 : node.w - 24, 12)}
                   </text>
                   <text
                     x={12}
@@ -391,12 +408,12 @@ export function TopologyView({
                     fontSize={10.5}
                     fill="var(--dsw-alias-label-secondary, #6e7781)"
                   >
-                    {truncateText(node.subtitle, 28)}
+                    {truncateByPx(node.subtitle, node.w - 24, 10.5)}
                   </text>
                   {node.badge !== undefined && (
-                    <g transform={`translate(${node.w - 64}, 10)`}>
+                    <g transform={`translate(${node.w - 68}, 10)`}>
                       <rect
-                        width={54}
+                        width={58}
                         height={18}
                         rx={9}
                         fill={
@@ -406,7 +423,7 @@ export function TopologyView({
                         }
                       />
                       <text
-                        x={27}
+                        x={29}
                         y={12.5}
                         textAnchor="middle"
                         fontSize={9.5}
@@ -417,7 +434,7 @@ export function TopologyView({
                             : 'var(--dsw-alias-label-secondary, #57606a)'
                         }
                       >
-                        {truncateText(node.badge, 7)}
+                        {truncateByPx(node.badge, 50, 9.5)}
                       </text>
                     </g>
                   )}

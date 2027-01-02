@@ -122,13 +122,13 @@ export class SessionBridge implements SessionBridgeLike {
       })
     }))
 
-    // Channel 2c & WorkspaceChanges tracker on durable `session/event`
+    // Channel 2c & WorkspaceChanges / Title tracker on durable `session/event`
     disposers.push(this.ctx.on('session/event', (session: unknown, event: unknown) => {
       const s = session as { id?: string; header?: { cwd?: string } } | undefined
       const ev = event as {
         type?: string
         seq?: unknown
-        data?: { source?: { kind?: string }; turn?: unknown }
+        data?: { source?: { kind?: string }; turn?: unknown; title?: unknown }
       } | undefined
       if (s?.id === undefined || ev === undefined) return
 
@@ -137,6 +137,31 @@ export class SessionBridge implements SessionBridgeLike {
           const turn = typeof ev.data?.turn === 'number' && Number.isFinite(ev.data.turn) ? ev.data.turn : 0
           this.deps.dsh.trackWorkspaceChangesEvent(s.id, ev.seq, turn)
         }
+        return
+      }
+
+      if (ev.type === 'session/title') {
+        const nextTitle = typeof ev.data?.title === 'string' ? ev.data.title.trim() : ''
+        if (nextTitle === '') return
+        const rec = this.deps.registry.getSnapshot().sessions[s.id]
+        if (rec === undefined) return
+        const headerCwd = s.header?.cwd
+        this.nonBlankNotified.add(s.id)
+        this.deps.eventBus.publish({
+          kind: 'session.changed',
+          record: rec,
+          runtime: {
+            sessionId: s.id,
+            title: nextTitle,
+            ...(headerCwd !== undefined ? { cwd: headerCwd } : {}),
+            ...(rec.workspaceId !== undefined ? { workspaceId: rec.workspaceId } : {}),
+            archived: false,
+            pinned: false,
+            active: false,
+            blank: false,
+            existsInHost: true,
+          },
+        })
         return
       }
 

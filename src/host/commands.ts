@@ -21,11 +21,17 @@ function formatCommandError(error: unknown): DshCommandResultLike {
   }
 }
 
-function formatTaskLine(task: WorkTaskView): string {
+function formatTaskLine(
+  task: WorkTaskView,
+  projectNameById?: ReadonlyMap<string, string>,
+): string {
   const scopeWarn = task.writeScopeWarnings.length > 0
     ? ` [改动范围重叠: ${task.writeScopeWarnings.map(w => `${w.taskId}:${w.scope}`).join(', ')}]`
     : ''
-  const proj = task.projectId !== undefined ? ` (${task.projectId})` : ''
+  const projLabel = task.projectId !== undefined
+    ? (projectNameById?.get(task.projectId) ?? task.projectId)
+    : undefined
+  const proj = projLabel !== undefined ? ` (${projLabel})` : ''
   const blockers = task.unresolvedBlockers.length > 0
     ? ` [等 ${task.unresolvedBlockers.join(', ')} 完成]`
     : ''
@@ -33,6 +39,18 @@ function formatTaskLine(task: WorkTaskView): string {
     ? ` [卡住: ${task.blockedReason.trim()}]`
     : ''
   return `- ${task.id} ${task.title}${proj} [rev ${task.revision}]${blockers}${stuck}${scopeWarn}`
+}
+
+function formatCollisionRequirements(
+  requirementIds: readonly string[],
+  reqTitleById: ReadonlyMap<string, string>,
+): string {
+  return requirementIds
+    .map(id => {
+      const title = reqTitleById.get(id)
+      return title !== undefined ? `「${title}」` : id
+    })
+    .join('、')
 }
 
 /**
@@ -69,6 +87,9 @@ export async function handleHubCommand(
       }
     }
 
+    const reqTitleById = new Map(snap.requirements.map(r => [r.id, r.title]))
+    const panelProjectNameById = new Map(panel.projects.map(p => [p.id, p.name]))
+
     if (record.scope === 'panel-discussion') {
       const panelReqs = snap.requirements.filter(r => r.panelId === panel.id)
       const activeReqs = panelReqs.filter(r => r.status !== 'completed' && r.status !== 'canceled')
@@ -85,7 +106,7 @@ export async function handleHubCommand(
       if (collisions.length > 0) {
         lines.push('', '### 仓库冲突')
         for (const col of collisions) {
-          lines.push(`- ⚠ ${col.projectName} (${col.repoPath}) 正被多个需求直接修改：${col.requirementIds.join(', ')}（建议开 Worktree）`)
+          lines.push(`- ⚠ ${col.projectName} (${col.repoPath}) 正被多个需求直接修改：${formatCollisionRequirements(col.requirementIds, reqTitleById)}（建议开 Worktree）`)
         }
       }
 
@@ -118,6 +139,10 @@ export async function handleHubCommand(
     const readySummary = await services.tasks.getReadySummary(req.id)
     const collisions = snap.repoCollisions.filter(c => c.requirementIds.includes(req.id))
     const { summary } = readySummary
+    const reqProjectNameById = new Map<string, string>(panelProjectNameById)
+    for (const proj of req.projects) {
+      reqProjectNameById.set(proj.projectId, proj.nameSnapshot)
+    }
 
     const lines: string[] = [
       `## Workspace Hub · 需求「${req.title}」(${req.id})`,
@@ -130,7 +155,7 @@ export async function handleHubCommand(
       lines.push('', '### 关联子项目')
       for (const proj of req.projects) {
         const wtTag = proj.worktree !== undefined ? ` [Worktree: ${proj.worktree.branch}]` : ' [主仓直挂]'
-        lines.push(`- ${proj.nameSnapshot} (${proj.projectId})${wtTag} — ${proj.mountedPath}`)
+        lines.push(`- ${proj.nameSnapshot}${wtTag} — ${proj.mountedPath}`)
       }
     } else {
       lines.push('', '### 关联子项目', '- 暂未挂载子项目')
@@ -139,7 +164,7 @@ export async function handleHubCommand(
     if (collisions.length > 0) {
       lines.push('', '### 跨需求主仓碰撞告警')
       for (const col of collisions) {
-        lines.push(`- ⚠ ${col.projectName} (${col.repoPath}) 同时被 ${col.requirementIds.join(', ')} 挂载，建议开启 Worktree 隔离。`)
+        lines.push(`- ⚠ ${col.projectName} (${col.repoPath}) 同时被 ${formatCollisionRequirements(col.requirementIds, reqTitleById)} 挂载，建议开启 Worktree 隔离。`)
       }
     }
 
@@ -153,14 +178,14 @@ export async function handleHubCommand(
     } else {
       lines.push('可开始的任务：')
       for (const task of readySummary.readyTasks) {
-        lines.push(formatTaskLine(task))
+        lines.push(formatTaskLine(task, reqProjectNameById))
       }
     }
 
     if (readySummary.inProgressTasks.length > 0) {
       lines.push('进行中任务：')
       for (const task of readySummary.inProgressTasks) {
-        lines.push(formatTaskLine(task))
+        lines.push(formatTaskLine(task, reqProjectNameById))
       }
     }
 
@@ -193,21 +218,38 @@ export async function handleTaskCommand(
     const requirementId = record.requirementId
     const raw = invocation.rawInput.trim()
 
+    const snap = services.registry.getSnapshot()
+    const req = snap.requirements.find(r => r.id === requirementId)
+    const projectNameById = new Map<string, string>()
+    if (req !== undefined) {
+      const panel = snap.panels.find(p => p.id === req.panelId)
+      for (const p of panel?.projects ?? []) projectNameById.set(p.id, p.name)
+      for (const p of req.projects) projectNameById.set(p.projectId, p.nameSnapshot)
+    }
+
     if (raw === '' || raw === 'ready' || raw.startsWith('ready ')) {
       const rest = raw === '' || raw === 'ready' ? '' : raw.slice('ready'.length).trim()
-      const projectId = rest !== '' ? rest.split(/\s+/)[0] : undefined
+      const projectArg = rest !== '' ? rest.split(/\s+/)[0] : undefined
+      // Allow filtering by either projectId or project name.
+      let projectId = projectArg
+      if (projectArg !== undefined && req !== undefined && !projectNameById.has(projectArg)) {
+        const byName = req.projects.find(p => p.nameSnapshot.toLowerCase() === projectArg.toLowerCase())
+        if (byName !== undefined) projectId = byName.projectId
+      }
       const readySummary = await services.tasks.getReadySummary(requirementId, projectId)
       const { summary } = readySummary
+      const reqLabel = req !== undefined ? `「${req.title}」` : requirementId
+      const projDisplay = projectId !== undefined ? (projectNameById.get(projectId) ?? projectId) : undefined
 
       const lines: string[] = [
-        `## 任务清单（需求 ${requirementId}${projectId !== undefined ? ` · 项目 ${projectId}` : ''}）`,
+        `## 任务清单（需求 ${reqLabel}${projDisplay !== undefined ? ` · 项目 ${projDisplay}` : ''}）`,
         `共 ${summary.total} 个｜可开始 ${summary.ready}｜进行中 ${summary.inProgress}｜卡住 ${summary.blocked}｜已完成 ${summary.done}`,
       ]
 
       if (readySummary.readyTasks.length > 0) {
         lines.push('', '### 可开始')
         for (const task of readySummary.readyTasks) {
-          lines.push(formatTaskLine(task))
+          lines.push(formatTaskLine(task, projectNameById))
         }
       } else {
         lines.push('', '### 可开始', '- 还没有可开始的任务')
@@ -216,14 +258,14 @@ export async function handleTaskCommand(
       if (readySummary.inProgressTasks.length > 0) {
         lines.push('', '### 进行中')
         for (const task of readySummary.inProgressTasks) {
-          lines.push(formatTaskLine(task))
+          lines.push(formatTaskLine(task, projectNameById))
         }
       }
 
       if (readySummary.blockedTasks.length > 0) {
         lines.push('', '### 卡住了 / 等依赖')
         for (const task of readySummary.blockedTasks) {
-          lines.push(formatTaskLine(task))
+          lines.push(formatTaskLine(task, projectNameById))
         }
       }
 
@@ -265,7 +307,7 @@ export async function handleTaskCommand(
       if (result.newlyReadyTasks.length > 0) {
         lines.push('', `新解锁 ${result.newlyReadyTasks.length} 个可开始的任务：`)
         for (const nextTask of result.newlyReadyTasks) {
-          lines.push(formatTaskLine(nextTask))
+          lines.push(formatTaskLine(nextTask, projectNameById))
         }
       } else {
         lines.push('没有新解锁的下游任务。')

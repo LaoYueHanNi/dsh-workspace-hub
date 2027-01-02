@@ -1,5 +1,41 @@
-import { isAbsolute, relative, resolve } from 'node:path'
+import { stat } from 'node:fs/promises'
+import { isAbsolute, join, relative, resolve } from 'node:path'
+import { computeRepoCollisions, pathCompareKey } from '../shared/naming.ts'
+import type { RepoCollisionWarning, Requirement } from '../shared/types.ts'
 import { HubDomainError } from './errors.ts'
+
+/**
+ * Compute active main-repo collisions while filtering out existing on-disk non-Git directories
+ * (e.g. plain documentation folders that cannot use Git Worktree isolation).
+ * Non-existent paths (such as virtual paths in unit tests) are kept as-is to avoid false negatives.
+ */
+export async function computeGitRepoCollisions(
+  requirements: readonly Requirement[],
+): Promise<RepoCollisionWarning[]> {
+  const raw = computeRepoCollisions(requirements)
+  if (raw.length === 0) return raw
+
+  const nonGitRepoKeys = new Set<string>()
+  await Promise.all(
+    raw.map(async (col) => {
+      try {
+        const dirInfo = await stat(col.repoPath)
+        if (!dirInfo.isDirectory()) return
+      } catch {
+        // Directory does not exist on disk (e.g. virtual test path or unmounted drive): do not suppress.
+        return
+      }
+      try {
+        await stat(join(col.repoPath, '.git'))
+      } catch {
+        nonGitRepoKeys.add(pathCompareKey(col.repoPath))
+      }
+    }),
+  )
+
+  if (nonGitRepoKeys.size === 0) return raw
+  return computeRepoCollisions(requirements, { nonGitRepoKeys })
+}
 
 /**
  * Resolve `targetPath` relative to `rootDir` on the Host filesystem and reject

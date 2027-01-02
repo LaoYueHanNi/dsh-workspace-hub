@@ -15,10 +15,15 @@ import { formatHubError, formatHubWarnings } from './format-feedback.ts'
 import { useHubT, type ExternalTranslateFn, type LocaleKey } from './locales.ts'
 import { BindSessionModal } from './modals/BindSessionModal.tsx'
 import { CreateRequirementModal } from './modals/CreateRequirementModal.tsx'
+import {
+  DirectoryBrowseModal,
+  type HostBrowseDirectoryListing,
+} from './modals/DirectoryBrowseModal.tsx'
 import { FanOutModal } from './modals/FanOutModal.tsx'
 import { PanelSettingsModal } from './modals/PanelSettingsModal.tsx'
 import { TaskEditModal } from './modals/TaskEditModal.tsx'
 import { WorktreeModal } from './modals/WorktreeModal.tsx'
+import { resolveSessionDisplayTitle } from './session-display.ts'
 import {
   useHubStore,
   type HubActiveView,
@@ -32,12 +37,19 @@ import { KanbanBoardView } from './views/KanbanBoardView.tsx'
 import { RequirementCockpit } from './views/RequirementCockpit.tsx'
 import { TopologyView } from './views/TopologyView.tsx'
 
+export interface BrowseDirectoryDriver {
+  preferBrowse: boolean
+  listDirectory?: (path?: string, signal?: AbortSignal) => Promise<HostBrowseDirectoryListing>
+  createDirectory?: (path: string, name: string) => Promise<string>
+}
+
 export interface WorkbenchShellProps {
   store: HubClientStore
   t?: ExternalTranslateFn | undefined
   openSession: (sessionId: string) => void
   openFileInSessionSidebar: (sessionId: string, absolutePath: string) => void
   pickDirectory: () => Promise<string | null>
+  getBrowseDirectoryDriver?: (() => BrowseDirectoryDriver) | undefined
   stayOnWorkbenchBriefly: (durationMs?: number) => void
 }
 
@@ -108,12 +120,15 @@ export function WorkbenchShell({
   openSession,
   openFileInSessionSidebar,
   pickDirectory,
+  getBrowseDirectoryDriver,
   stayOnWorkbenchBriefly,
 }: WorkbenchShellProps) {
   const state = useHubStore(store)
   const tr = useHubT(externalT)
 
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 1280 : false,
+  )
   const [notices, setNotices] = useState<HubNoticeItem[]>([])
   const [creatingDiscussion, setCreatingDiscussion] = useState(false)
 
@@ -124,6 +139,41 @@ export function WorkbenchShell({
   const [fanOutModal, setFanOutModal] = useState<FanOutModalState | null>(null)
   const [bindSessionModal, setBindSessionModal] = useState<Requirement | null>(null)
   const [worktreeModal, setWorktreeModal] = useState<WorktreeModalState | null>(null)
+  const [browsePickerState, setBrowsePickerState] = useState<{
+    listDirectory: (path?: string, signal?: AbortSignal) => Promise<HostBrowseDirectoryListing>
+    createDirectory?: (path: string, name: string) => Promise<string>
+    resolve: (picked: string | null) => void
+  } | null>(null)
+
+  const openInBrowserDirectoryPicker = useCallback((
+    driver: BrowseDirectoryDriver,
+  ): Promise<string | null> => {
+    if (driver.listDirectory === undefined) {
+      return Promise.reject(new Error(tr('dirPicker.unavailable')))
+    }
+    return new Promise<string | null>((resolve) => {
+      setBrowsePickerState({
+        listDirectory: driver.listDirectory!,
+        ...(driver.createDirectory !== undefined ? { createDirectory: driver.createDirectory } : {}),
+        resolve,
+      })
+    })
+  }, [tr])
+
+  const effectivePickDirectory = useCallback(async (): Promise<string | null> => {
+    const driver = getBrowseDirectoryDriver?.()
+    if (driver?.preferBrowse === true && driver.listDirectory !== undefined) {
+      return openInBrowserDirectoryPicker(driver)
+    }
+    try {
+      return await pickDirectory()
+    } catch (err: unknown) {
+      if (driver?.listDirectory !== undefined) {
+        return openInBrowserDirectoryPicker(driver)
+      }
+      throw err
+    }
+  }, [getBrowseDirectoryDriver, openInBrowserDirectoryPicker, pickDirectory])
 
   const noticeSeqRef = useRef(0)
   const noticeTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
@@ -284,12 +334,12 @@ export function WorkbenchShell({
           {activePanel !== null && (
             <button
               type="button"
-              className={`${tokens.btn} ${tokens.btnGhost} ${tokens.btnSm}`}
+              className={`${tokens.btn} ${css.sidebarToggleBtn}`}
               title={sidebarCollapsed ? tr('common.expand') : tr('common.collapse')}
               aria-label={sidebarCollapsed ? tr('common.expand') : tr('common.collapse')}
               onClick={() => setSidebarCollapsed(prev => !prev)}
             >
-              {sidebarCollapsed ? '▸' : '▾'}
+              {sidebarCollapsed ? '»' : '«'}
             </button>
           )}
           <select
@@ -315,7 +365,7 @@ export function WorkbenchShell({
           {activePanel !== null && (
             <button
               type="button"
-              className={`${tokens.btn} ${tokens.btnSm}`}
+              className={tokens.btn}
               onClick={() => setPanelModal({ mode: 'edit', panel: activePanel })}
             >
               {tr('panel.settings')}
@@ -323,7 +373,7 @@ export function WorkbenchShell({
           )}
           <button
             type="button"
-            className={`${tokens.btn} ${tokens.btnSm}`}
+            className={tokens.btn}
             onClick={() => setPanelModal({ mode: 'create' })}
           >
             {tr('panel.new')}
@@ -360,7 +410,7 @@ export function WorkbenchShell({
           />
           <button
             type="button"
-            className={`${tokens.btn} ${tokens.btnSm}`}
+            className={tokens.btn}
             disabled={state.loading}
             onClick={() => {
               void store.refresh()
@@ -448,7 +498,11 @@ export function WorkbenchShell({
                   {discussionSessions.map((session) => {
                     const runtime = snapshot?.sessionRuntime[session.sessionId]
                     const liveStatus = store.getSessionLiveStatus(session.sessionId)
-                    const title = runtime?.title ?? session.sessionId
+                    const title = resolveSessionDisplayTitle(session.sessionId, {
+                      record: session,
+                      runtime,
+                      t: tr,
+                    })
                     const liveKey = `session.live.${liveStatus}` as LocaleKey
                     return (
                       <button
@@ -619,7 +673,7 @@ export function WorkbenchShell({
           mode={panelModal.mode}
           {...(panelModal.mode === 'edit' ? { panel: panelModal.panel } : {})}
           t={tr}
-          pickDirectory={pickDirectory}
+          pickDirectory={effectivePickDirectory}
           onClose={() => setPanelModal(null)}
           onSaved={(savedPanel: ProductPanel, warnings: HubWarning[]) => {
             store.selectPanel(savedPanel.id)
@@ -637,7 +691,7 @@ export function WorkbenchShell({
           panel={activePanel}
           gitWorktreeAvailable={snapshot?.capabilities.gitWorktreeAvailable ?? false}
           t={tr}
-          pickDirectory={pickDirectory}
+          pickDirectory={effectivePickDirectory}
           onClose={() => setCreateReqModalOpen(false)}
           onCreated={(requirement: Requirement, warnings: HubWarning[]) => {
             store.selectRequirement(requirement.id)
@@ -708,6 +762,24 @@ export function WorkbenchShell({
           onCompleted={(warnings: HubWarning[]) => {
             notifyWarnings(warnings)
             setWorktreeModal(null)
+          }}
+        />
+      )}
+
+      {browsePickerState !== null && (
+        <DirectoryBrowseModal
+          listDirectory={browsePickerState.listDirectory}
+          createDirectory={browsePickerState.createDirectory}
+          t={tr}
+          onSelect={(pickedPath) => {
+            const done = browsePickerState.resolve
+            setBrowsePickerState(null)
+            done(pickedPath)
+          }}
+          onClose={() => {
+            const done = browsePickerState.resolve
+            setBrowsePickerState(null)
+            done(null)
           }}
         />
       )}

@@ -302,13 +302,13 @@ export function TaskCard({
           <div ref={menuRef} className={css.menuWrap}>
             <button
               type="button"
-              className={`${base.btn} ${base.btnSm} ${base.btnGhost}`}
+              className={`${base.btn} ${base.btnSm} ${base.btnGhost} ${base.btnIconSm}`}
               aria-label={t('common.more')}
               aria-haspopup="menu"
               aria-expanded={menuOpen}
               onClick={() => setMenuOpen(prev => !prev)}
             >
-              …
+              ⋯
             </button>
             {menuOpen && (
               <div className={css.menuDropdown} role="menu">
@@ -472,7 +472,7 @@ export function TaskCard({
       {/* Done task 1-line summary + expandable handoff detail (U-3) */}
       {task.status === 'done' && task.handoff !== undefined && !handoffExpanded && (
         <div className={css.handoffPreviewLine} title={task.handoff.summary}>
-          {task.handoff.summary}
+          <span className={css.handoffPreviewTag}>{t('task.handoffTitle')}:</span> {task.handoff.summary}
         </div>
       )}
 

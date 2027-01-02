@@ -484,7 +484,14 @@ describe('WorktreeBridge V2 (Saga rollback, branch conflicts, read-only status, 
       conflicted: true,
     })
 
-    const cleaned = await bridge.cleanForRequirement(req)
+    // Atomic pre-check refuses dirty/conflicted worktree before deleting anything when force is false.
+    await expect(bridge.cleanForRequirement(req)).rejects.toMatchObject({
+      code: 'worktree-dirty',
+      httpStatus: 409,
+    })
+    expect(removed).toEqual([])
+
+    const cleaned = await bridge.cleanForRequirement(req, { force: true })
     expect(removed).toEqual([normalizePath(wtWeb)])
     expect(cleaned.projects[0]?.mountedPath).toBe(repoWeb)
     expect(cleaned.projects[0]?.worktree).toBeUndefined()

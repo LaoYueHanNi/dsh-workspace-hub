@@ -214,33 +214,38 @@ export class ArtifactsService implements ArtifactsServiceLike {
     req: Requirement,
     relativePath: string,
     initialContent?: string,
+    options?: { overwrite?: boolean },
   ): Promise<ArtifactEntry> {
     const trimmed = relativePath.trim()
     if (trimmed === '') {
       throw new HubDomainError('bad-request', 400, 'Artifact filename must not be empty')
     }
 
-    const normalizedTarget = /\.[A-Za-z0-9]+$/.test(trimmed) ? trimmed : `${trimmed}.md`
+    const overwrite = options?.overwrite === true
+    const normalizedTarget = overwrite || /\.[A-Za-z0-9]+$/.test(trimmed) ? trimmed : `${trimmed}.md`
     const resolved = resolvePathWithinRoot(req.dirPath, normalizedTarget)
 
     if (
       resolved.relativePath === ''
       || resolved.relativePath === '.workspace-hub'
       || resolved.relativePath.startsWith('.workspace-hub/')
+      || (overwrite && resolved.relativePath === 'AGENTS.md')
     ) {
       throw new HubDomainError('bad-request', 400, `Artifact path "${relativePath}" targets a reserved location`, {
         relativePath,
       })
     }
 
-    try {
-      await stat(resolved.absolutePath)
-      throw new HubDomainError('bad-request', 400, `Artifact "${resolved.relativePath}" already exists`, {
-        relativePath: resolved.relativePath,
-      })
-    } catch (error: unknown) {
-      if (error instanceof HubDomainError) throw error
-      if (getErrorCode(error) !== 'ENOENT') throw error
+    if (!overwrite) {
+      try {
+        await stat(resolved.absolutePath)
+        throw new HubDomainError('bad-request', 400, `Artifact "${resolved.relativePath}" already exists`, {
+          relativePath: resolved.relativePath,
+        })
+      } catch (error: unknown) {
+        if (error instanceof HubDomainError) throw error
+        if (getErrorCode(error) !== 'ENOENT') throw error
+      }
     }
 
     await mkdir(dirname(resolved.absolutePath), { recursive: true })

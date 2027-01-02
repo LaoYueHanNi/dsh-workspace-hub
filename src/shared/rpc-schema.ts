@@ -272,6 +272,7 @@ export const RPC_PAYLOAD_SCHEMAS: Readonly<Record<HubRpcAction, unknown>> = {
     requirementId: z.string().required(),
     relativePath: z.string().required(),
     content: z.string(),
+    overwrite: z.boolean(),
   }),
   'host.directories': z.object({}),
 }
@@ -841,10 +842,12 @@ const PAYLOAD_VALIDATORS: { [A in HubRpcAction]: PayloadValidator<A> } = {
     const requirementId = parseNonEmptyString(rec.requirementId, [...path, 'requirementId'])
     const relativePath = parseNonEmptyString(rec.relativePath, [...path, 'relativePath'])
     const content = parseOptional(rec, 'content', path, parseString)
+    const overwrite = parseOptional(rec, 'overwrite', path, parseBoolean)
     return {
       requirementId,
       relativePath,
       ...(content !== undefined ? { content } : {}),
+      ...(overwrite !== undefined ? { overwrite } : {}),
     }
   },
 

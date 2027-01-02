@@ -88,18 +88,31 @@ export class WorktreeBridge implements WorktreeBridgeLike {
     return Promise.all(selected.map(async (project): Promise<WorktreeInspectItem> => {
       const repoInfo = await svc.inspectRepo(project.path)
       let occupiedByRequirement: { requirementId: string; title: string } | undefined
-      if (targetBranch !== undefined && targetBranch !== '') {
-        for (const other of input.allRequirements) {
-          if (other.id === input.currentRequirementId) continue
-          const match = other.projects.find(
-            ref => pathsEqual(ref.repoPath, project.path) && ref.worktree?.branch === targetBranch,
-          )
-          if (match !== undefined) {
-            occupiedByRequirement = { requirementId: other.id, title: other.title }
-            break
+      const otherReqWorktreeBranches = new Set<string>()
+      for (const other of input.allRequirements) {
+        if (other.id === input.currentRequirementId) continue
+        for (const ref of other.projects) {
+          if (!pathsEqual(ref.repoPath, project.path)) continue
+          if (ref.worktree?.branch !== undefined) {
+            otherReqWorktreeBranches.add(ref.worktree.branch)
+            if (targetBranch !== undefined && targetBranch !== '' && ref.worktree.branch === targetBranch && occupiedByRequirement === undefined) {
+              occupiedByRequirement = { requirementId: other.id, title: other.title }
+            }
           }
         }
       }
+
+      const rawBranches = repoInfo.branches ?? []
+      const branchPriority = (branch: string): number => {
+        if (branch === repoInfo.currentBranch) return 0
+        if (branch === 'main' || branch === 'master') return 1
+        if (branch === 'develop' || branch === 'dev') return 2
+        if (otherReqWorktreeBranches.has(branch)) return 4
+        return 3
+      }
+      const sortedBranches = rawBranches
+        .slice()
+        .sort((a, b) => branchPriority(a) - branchPriority(b) || a.localeCompare(b))
 
       return {
         projectId: project.id,
@@ -108,7 +121,7 @@ export class WorktreeBridge implements WorktreeBridgeLike {
         mountedPath: normalizePath(project.path),
         isGitRepo: repoInfo.isGitRepo,
         ...(repoInfo.currentBranch !== undefined ? { currentBranch: repoInfo.currentBranch } : {}),
-        branches: repoInfo.branches ?? [],
+        branches: sortedBranches,
         ...(occupiedByRequirement !== undefined ? { occupiedByRequirement } : {}),
       }
     }))
@@ -286,6 +299,11 @@ export class WorktreeBridge implements WorktreeBridgeLike {
       try {
         const repoInfo = await svc.inspectRepo(ref.repoPath)
         if (!repoInfo.isGitRepo) {
+          warnings.push({
+            code: 'worktree-non-git-skipped',
+            params: { projectName: ref.nameSnapshot },
+            message: `Project "${ref.nameSnapshot}" is not a Git repository; kept its original directory.`,
+          })
           nextProjects.push(ref)
           continue
         }
@@ -416,6 +434,44 @@ export class WorktreeBridge implements WorktreeBridgeLike {
     const removedPaths: string[] = []
     const warnings: HubWarning[] = []
     const nextProjects: RequirementProjectRef[] = []
+
+    // Atomic pre-check when force is not set: refuse before removing any worktree if any is dirty/conflicted.
+    if (options.force !== true) {
+      const worktreeRefs = req.projects.filter(ref => ref.worktree !== undefined)
+      const dirtyProjects: Array<{ projectId: string; name: string; uncommittedCount: number; conflicted: boolean; inProgressOp?: string }> = []
+      await Promise.all(
+        worktreeRefs.map(async (ref) => {
+          const wt = ref.worktree!
+          try {
+            const inspected = await svc.inspectWorktree(wt.path)
+            if (!inspected.exists) return
+            const uncommittedCount = inspected.uncommittedCount ?? inspected.dirty ?? 0
+            const conflicted = inspected.conflicted === true
+            if (uncommittedCount > 0 || conflicted || inspected.inProgressOp !== undefined) {
+              dirtyProjects.push({
+                projectId: ref.projectId,
+                name: ref.nameSnapshot,
+                uncommittedCount,
+                conflicted,
+                ...(inspected.inProgressOp !== undefined ? { inProgressOp: inspected.inProgressOp } : {}),
+              })
+            }
+          } catch {
+            // Defer unexpected inspect errors to removeWorktree.
+          }
+        }),
+      )
+
+      if (dirtyProjects.length > 0) {
+        const names = dirtyProjects.map(item => item.name).join(', ')
+        throw new HubDomainError(
+          'worktree-dirty',
+          409,
+          `Cannot clean worktrees with uncommitted changes or conflicts (${names}); commit/stash first or retry with force.`,
+          { projects: dirtyProjects },
+        )
+      }
+    }
 
     for (const ref of req.projects) {
       if (ref.worktree === undefined) {

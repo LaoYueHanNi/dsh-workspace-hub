@@ -45,17 +45,28 @@
 }
 
 .segBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  height: 22px;
   border: none;
   background: transparent;
   color: var(--dsw-alias-label-secondary, #6e7781);
-  padding: 4px 10px;
+  padding: 0 10px;
   border-radius: 4px;
   font-family: inherit;
   font-size: 12px;
   font-weight: 500;
+  line-height: 1;
   cursor: pointer;
   white-space: nowrap;
   transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.segBtn:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary, #2563eb);
+  outline-offset: 1px;
 }
 
 .segBtn:hover:not(:disabled) {
@@ -92,6 +103,9 @@
 }
 
 .tabPill {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
   border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.24));
   background: transparent;
   color: var(--dsw-alias-label-secondary, #6e7781);
@@ -102,6 +116,11 @@
   cursor: pointer;
   white-space: nowrap;
   transition: border-color 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+}
+
+.tabPill:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary, #2563eb);
+  outline-offset: 1px;
 }
 
 .tabPill:hover {

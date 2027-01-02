@@ -18,6 +18,7 @@ export type HubErrorCode =
   | 'requirement-invalid-transition'
   | 'requirement-dir-unavailable'
   | 'worktree-branch-conflict'
+  | 'worktree-dirty'
   | 'worktree-service-unavailable'
   | 'prompt-dispatch-unavailable'
   | 'internal-error'
@@ -28,6 +29,7 @@ export type HubWarningCode =
   | 'agents-md-malformed-markers'
   | 'manifest-sync-failed'
   | 'worktree-service-unavailable'
+  | 'worktree-non-git-skipped'
   | 'worktree-already-absent'
   | 'worktree-removed-project-leftover'
   | 'workspace-reused-existing'
@@ -632,7 +634,7 @@ export interface HubRpcPayloadMap {
   'worktree.clean': { requirementId: string; force?: boolean; deleteManagedFocusWorkspaces?: boolean }
   'artifacts.list': { requirementId: string }
   'artifacts.read': { requirementId: string; relativePath: string }
-  'artifacts.create': { requirementId: string; relativePath: string; content?: string }
+  'artifacts.create': { requirementId: string; relativePath: string; content?: string; overwrite?: boolean }
   'host.directories': Record<string, never>
 }
 

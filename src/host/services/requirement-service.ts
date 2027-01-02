@@ -23,7 +23,6 @@ import type {
 import { computeTaskSummary, computeTaskViews, validateTaskDag } from '../../shared/dag.ts'
 import {
   buildDefaultRequirementDirName,
-  computeRepoCollisions,
   normalizePath,
   sanitizeDirSegment,
   slugifyBranchName,
@@ -44,7 +43,7 @@ import type {
   WorktreeBridgeLike,
 } from '../contracts.ts'
 import { HubDomainError } from '../errors.ts'
-import { resolvePathWithinRoot } from '../path-utils.ts'
+import { computeGitRepoCollisions, resolvePathWithinRoot } from '../path-utils.ts'
 
 export interface RequirementServiceDeps {
   registry: RegistryStoreLike
@@ -173,9 +172,12 @@ export class RequirementService implements RequirementServiceLike {
     return panel
   }
 
-  private publishRequirementChanged(requirement: Requirement, taskSummary?: RequirementTaskSummary): void {
+  private async publishRequirementChanged(
+    requirement: Requirement,
+    taskSummary?: RequirementTaskSummary,
+  ): Promise<void> {
     const summary = taskSummary ?? this.deps.taskStore.getCachedSummary(requirement.id)
-    const repoCollisions = computeRepoCollisions(this.deps.registry.getSnapshot().requirements)
+    const repoCollisions = await computeGitRepoCollisions(this.deps.registry.getSnapshot().requirements)
     this.deps.eventBus.publish({
       kind: 'requirement.changed',
       requirement,
@@ -330,7 +332,7 @@ export class RequirementService implements RequirementServiceLike {
       })
     }
 
-    this.publishRequirementChanged(requirement, taskSummary)
+    await this.publishRequirementChanged(requirement, taskSummary)
     if (taskViews.length > 0) {
       this.deps.eventBus.publish({
         kind: 'tasks.changed',
@@ -566,7 +568,7 @@ export class RequirementService implements RequirementServiceLike {
       }
     }
 
-    this.publishRequirementChanged(requirement)
+    await this.publishRequirementChanged(requirement)
     return { requirement, warnings }
   }
 
@@ -577,11 +579,12 @@ export class RequirementService implements RequirementServiceLike {
     const result = await this.deps.registry.deleteRequirement(requirementId)
     this.deps.taskStore.evictCache(requirementId)
 
+    const repoCollisions = await computeGitRepoCollisions(this.deps.registry.getSnapshot().requirements)
     this.deps.eventBus.publish({
       kind: 'requirement.deleted',
       requirementId,
       unboundSessionIds: result.unboundSessionIds,
-      repoCollisions: computeRepoCollisions(this.deps.registry.getSnapshot().requirements),
+      repoCollisions,
     })
 
     return result
@@ -608,13 +611,22 @@ export class RequirementService implements RequirementServiceLike {
       // Best-effort manifest refresh.
     }
 
-    this.publishRequirementChanged(requirement)
+    await this.publishRequirementChanged(requirement)
     return { requirement, warnings: ensured.warnings }
   }
 
   async inspectHealth(requirementId: string): Promise<RequirementHealthReport> {
     const req = this.requireRequirement(requirementId)
-    return this.deps.dsh.inspectRequirementHealth(req)
+    const report = await this.deps.dsh.inspectRequirementHealth(req)
+    if (this.deps.taskStore.markDirectoryAvailability !== undefined) {
+      const prevUnavailable = this.deps.taskStore.getCachedSummary(req.id).unavailable === true
+      const nextSummary = await this.deps.taskStore.markDirectoryAvailability(req, report.dirExists)
+      const nextUnavailable = nextSummary.unavailable === true
+      if (prevUnavailable !== nextUnavailable) {
+        await this.publishRequirementChanged(req, nextSummary)
+      }
+    }
+    return report
   }
 
   async createSession(
@@ -686,7 +698,7 @@ export class RequirementService implements RequirementServiceLike {
           } catch {
             // Best-effort manifest refresh.
           }
-          this.publishRequirementChanged(req)
+          await this.publishRequirementChanged(req)
         }
       }
     }
@@ -1032,7 +1044,7 @@ export class RequirementService implements RequirementServiceLike {
       })
     }
 
-    this.publishRequirementChanged(requirement)
+    await this.publishRequirementChanged(requirement)
     return { requirement, warnings }
   }
 
@@ -1096,7 +1108,7 @@ export class RequirementService implements RequirementServiceLike {
       })
     }
 
-    this.publishRequirementChanged(requirement)
+    await this.publishRequirementChanged(requirement)
     return {
       requirement,
       removedPaths: cleaned.removedPaths,
